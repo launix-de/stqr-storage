@@ -479,7 +479,7 @@ func replyLayout(prefix []byte) (int, int) {
 // Only owned bytes may escape the reader's reusable prefix.
 func (t *objectTransport) readReply(r io.Reader, prefix []byte) (Message, error) {
 	// Datagram reassembly already owns a complete immutable frame.
-	if buf, ok := r.(*udpwire.Frame); ok {
+	if buf, ok := r.(*frames.Owned); ok {
 		defer buf.Credit.Release()
 		return DecodeMessage(buf.Bytes())
 	}

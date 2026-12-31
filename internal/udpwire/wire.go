@@ -2,6 +2,9 @@
 package udpwire
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/hkdf"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -13,42 +16,64 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+
+	"golang.org/x/crypto/poly1305"
 )
 
-const Version = "stqr3.2"
+const Version = "stqr3.3"
 const (
 	tag        = 16
 	prefix     = tag + 32
-	reportSize = tag + 32 + Slots/8
+	reportBase = tag + 32
+	reportSize = reportBase + Slots/8
 	maxPayload = 48 << 10
 )
 
 var ErrClosed = errors.New("udp: session closed")
 var order = binary.BigEndian
-var dataDomain = []byte{1}
 
 // Both sides serialize MAC operations on their session event loop.
 type key struct {
-	secret [32]byte
-	mac    hash.Hash
-	sum    [32]byte
+	secret  [32]byte
+	mac     hash.Hash
+	block   cipher.Block
+	oneTime [32]byte
+	sum     [32]byte
 }
 
-// DTLS protects the directional keys. The domain byte distinguishes payloads from control records.
+// Each offer carries a fresh directional secret over DTLS. Data uses
+// Poly1305-AES with the packet number and message serial as nonce.
+// Retransmission reuses the original immutable packet. Control messages
+// have no such sequence space and use an independent HMAC key.
 func (k *key) sign(p []byte, parts ...[]byte) {
-	if k.mac == nil {
-		k.mac = hmac.New(sha256.New, k.secret[:])
-	}
-	mac := k.mac
-	mac.Reset()
 	if len(parts) > 0 {
-		mac.Write(dataDomain)
+		if k.block == nil {
+			material := k.derive(" data")
+			k.block, _ = aes.NewCipher(material[:16])
+			copy(k.oneTime[:16], material[16:])
+		}
+		k.block.Encrypt(k.oneTime[16:], p[tag:tag+16])
+		mac := poly1305.New(&k.oneTime)
+		mac.Write(p[tag:])
+		for _, part := range parts {
+			mac.Write(part)
+		}
+		mac.Sum(p[:0])
+		return
 	}
-	mac.Write(p[tag:])
-	for _, part := range parts {
-		mac.Write(part)
+	if k.mac == nil {
+		k.mac = hmac.New(sha256.New, k.derive(" control"))
 	}
-	copy(p, mac.Sum(k.sum[:0])[:tag])
+	k.mac.Reset()
+	k.mac.Write(p[tag:])
+	copy(p, k.mac.Sum(k.sum[:0])[:tag])
+}
+func (k *key) derive(label string) []byte {
+	material, err := hkdf.Key(sha256.New, k.secret[:], nil, Version+label, 32)
+	if err != nil {
+		panic(err)
+	}
+	return material
 }
 func (k *key) valid(p []byte, parts ...[]byte) bool {
 	if len(p) < tag {
@@ -176,16 +201,26 @@ func (c *Client) Run(r *Receiver) error {
 		}
 		counter++
 		since = 0
-		order.PutUint64(reply[tag:], counter)
-		order.PutUint64(reply[24:], r.next)
-		order.PutUint64(reply[32:], r.high)
-		for i, word := range r.seen {
-			order.PutUint64(reply[40+i*8:], word)
-		}
-		order.PutUint64(reply[reportSize-8:], round)
-		c.k.sign(reply[:])
-		if _, err = c.Write(reply[:]); err != nil {
+		if _, err = c.Write(r.report(&reply, &c.k, counter, round)); err != nil {
 			return err
 		}
 	}
+}
+
+// A cumulative ACK only needs the cursor. Append the sparse bitmap
+// when some packets below the announced high-water mark are missing.
+func (w *Window) report(buf *[reportSize]byte, k *key, counter, round uint64) []byte {
+	order.PutUint64(buf[tag:], counter)
+	order.PutUint64(buf[24:], w.next)
+	order.PutUint64(buf[32:], w.high)
+	p := buf[:reportBase]
+	if w.next != w.high {
+		p = buf[:]
+		for i, word := range w.seen {
+			order.PutUint64(p[40+i*8:], word)
+		}
+	}
+	order.PutUint64(p[len(p)-8:], round)
+	k.sign(p)
+	return p
 }

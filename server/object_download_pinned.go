@@ -7,6 +7,7 @@ import (
 	"io"
 
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/internal/udpwire"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -48,7 +49,7 @@ func (ws *wsSession) sendPinnedChunk(ctx context.Context, read *bucketReadPin, o
 			return fail(503, "object changed during download; retry")
 		}
 		err := read.mapped.WithRangeView(read.mappedOffset+offset, count, func(view volume.ReadView) error {
-			if len(view.Segments) > maxMappedDownloadSegments {
+			if _, udp := ws.conn.(*udpwire.Session); !mappedDownloadFits(view, udp) {
 				buffer := bytes.NewBuffer(make([]byte, 0, int(count)))
 				if _, err := view.WriteTo(bucketContextWriter{ctx: ctx, w: buffer}); err != nil {
 					return err

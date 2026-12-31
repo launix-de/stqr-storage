@@ -12,8 +12,10 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/launix-de/stqr-storage/internal/frames"
 	"github.com/launix-de/stqr-storage/internal/memorybudget"
 	"github.com/pion/dtls/v3"
 )
@@ -143,14 +145,9 @@ type Session struct {
 	rx       *Client
 	once     sync.Once
 	done     chan struct{}
-	frames   chan *Frame
+	frames   chan *frames.Owned
 	deadline time.Time
-	serial   uint64
-}
-
-type Frame struct {
-	*bytes.Buffer
-	Credit *memorybudget.Credit
+	serial   atomic.Uint64
 }
 
 func Start(c net.Conn, tx *Sender, offer string, reserve Reserve) (*Session, error) {
@@ -158,14 +155,14 @@ func Start(c net.Conn, tx *Sender, offer string, reserve Reserve) (*Session, err
 	if err != nil {
 		return nil, err
 	}
-	s := &Session{ctl: c, tx: tx, rx: rx, done: make(chan struct{}), frames: make(chan *Frame)}
+	s := &Session{ctl: c, tx: tx, rx: rx, done: make(chan struct{}), frames: make(chan *frames.Owned)}
 	go func() { var b [1]byte; c.Read(b[:]); s.Close() }()
 	go func() {
 		defer s.Close()
 		// A partial owns its charge until it is discarded or handed to the reader.
 		r := Receiver{Reserve: reserve, Deliver: func(_ uint64, b []byte, credit *memorybudget.Credit) {
 			select {
-			case s.frames <- &Frame{bytes.NewBuffer(b), credit}:
+			case s.frames <- &frames.Owned{Buffer: bytes.NewBuffer(b), Credit: credit}:
 			case <-s.done:
 				credit.Release()
 			}
@@ -194,6 +191,12 @@ func (s *Session) WriteParts(parts ...[]byte) error {
 	return s.tx.Send(ctx, s.nextID(), parts)
 }
 
+// WriteView borrows the caller's pinned spans until both completion and
+// acknowledgement. Concurrent workers do not share the writer's deadline.
+func (s *Session) WriteView(ctx context.Context, parts [][]byte) error {
+	return s.tx.Send(ctx, s.nextID(), parts)
+}
+
 // Only independent requests with owned bodies may relinquish the writer
 // before acknowledgement. Ordered operations still join their send.
 func (s *Session) SubmitRead(header, body []byte, release func()) error {
@@ -208,6 +211,5 @@ func (s *Session) SubmitRead(header, body []byte, release func()) error {
 }
 func (s *Session) nextID() uint64 {
 	// Wire request IDs recur on continuations. Each frame needs its own identity.
-	s.serial++
-	return s.serial
+	return s.serial.Add(1)
 }

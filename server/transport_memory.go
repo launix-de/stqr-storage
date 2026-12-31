@@ -10,8 +10,8 @@ import (
 	"weak"
 
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/internal/frames"
 	"github.com/launix-de/stqr-storage/internal/memorybudget"
-	"github.com/launix-de/stqr-storage/internal/udpwire"
 )
 
 var errTransportMemory = fmt.Errorf("connection memory budget busy; retry: %w", client.ErrWouldBlock)
@@ -280,7 +280,7 @@ var transportScratch = sync.Pool{New: func() any { return new([transportReadBloc
 // admission; on refusal the next NextReader discards the frame remainder, so a
 // later explicit Sync remains readable without an uncharged discard buffer.
 func (ws *wsSession) readMemoryMessage(r io.Reader) (m client.Message, buffer *transportMemoryBuffer, err error) {
-	frame, _ := r.(*udpwire.Frame)
+	frame, _ := r.(*frames.Owned)
 	if frame != nil {
 		defer func() {
 			if err != nil {
@@ -288,11 +288,21 @@ func (ws *wsSession) readMemoryMessage(r io.Reader) (m client.Message, buffer *t
 			}
 		}()
 	}
-	block := transportScratch.Get().(*[transportReadBlock]byte)
-	defer transportScratch.Put(block)
-	header := block[:20:20]
-	if _, err = io.ReadFull(r, header[:]); err != nil {
-		return
+	var header []byte
+	var block *[transportReadBlock]byte
+	if frame != nil {
+		if frame.Len() < 20 {
+			err = io.ErrUnexpectedEOF
+			return
+		}
+		header = frame.Next(20)
+	} else {
+		block = transportScratch.Get().(*[transportReadBlock]byte)
+		defer transportScratch.Put(block)
+		header = block[:20:20]
+		if _, err = io.ReadFull(r, header); err != nil {
+			return
+		}
 	}
 	m, err = client.DecodeMessage(header)
 	m.Body = nil
@@ -310,8 +320,7 @@ func (ws *wsSession) readMemoryMessage(r io.Reader) (m client.Message, buffer *t
 		err = client.ErrProtocol
 		return
 	}
-	control := transportControl(m)
-	// Adopt the complete datagram body after the same envelope and role checks.
+	// Adopt the complete frame body after the same envelope and role checks.
 	if frame != nil {
 		m.Body = frame.Bytes()
 		buffer = &transportMemoryBuffer{credit: frame.Credit, data: m.Body}
@@ -319,6 +328,7 @@ func (ws *wsSession) readMemoryMessage(r io.Reader) (m client.Message, buffer *t
 	}
 	// Keep GET headers separate from mutable upload data. Their bindings and
 	// IDs are copied by decoding and completion waits for the borrowed writer.
+	control := transportControl(m)
 	get := m.Kind == client.Request && (m.Opcode == 0x100 || m.Opcode == 0x101)
 	initial := uint64(4096)
 	if get {

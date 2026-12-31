@@ -80,27 +80,6 @@ func (job borrowedWriteJob) run() borrowedWriteResult {
 	stop := context.AfterFunc(ctx, ws.close)
 	defer stop()
 
-	if udp, ok := ws.conn.(*udpwire.Session); ok {
-		parts := make([][]byte, 1, 1+len(job.view.Segments))
-		parts[0] = job.header
-		for _, segment := range job.view.Segments {
-			if segment.Data == nil {
-				for n := segment.Length; n > 0; {
-					count := min(n, uint64(len(udpZeros)))
-					parts = append(parts, udpZeros[:count])
-					n -= count
-				}
-			} else {
-				parts = append(parts, segment.Data)
-			}
-		}
-		err := udp.WriteParts(parts...)
-		if err != nil {
-			ws.close()
-			return borrowedWriteResult{sent: true, err: err}
-		}
-		return borrowedWriteResult{sent: true, transferred: job.view.Length}
-	}
 	writer, err := ws.conn.(*websocket.Conn).NextWriter(websocket.BinaryMessage)
 	var n uint64
 	if err == nil {
@@ -114,6 +93,31 @@ func (job borrowedWriteJob) run() borrowedWriteResult {
 }
 
 func (ws *wsSession) writeReadyView(ctx context.Context, header []byte, view volume.ReadView) borrowedWriteResult {
+	// UDP has its own packet scheduler. Keep this worker and its pin
+	// alive until completion without serializing unrelated responses.
+	if udp, ok := ws.conn.(*udpwire.Session); ok {
+		parts := make([][]byte, 1, 1+len(view.Segments))
+		parts[0] = header
+		for _, segment := range view.Segments {
+			if segment.Data == nil {
+				for n := segment.Length; n > 0; {
+					count := min(n, uint64(len(udpZeros)))
+					parts = append(parts, udpZeros[:count])
+					n -= count
+				}
+			} else {
+				parts = append(parts, segment.Data)
+			}
+		}
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		err := udp.WriteView(ctx, parts)
+		if err != nil {
+			ws.close()
+			return borrowedWriteResult{sent: true, err: err}
+		}
+		return borrowedWriteResult{sent: true, transferred: view.Length}
+	}
 	done := frameCompletions.Get().(chan borrowedWriteResult)
 	defer frameCompletions.Put(done)
 	select {

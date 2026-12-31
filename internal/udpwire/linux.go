@@ -114,6 +114,7 @@ func (s *Sender) submit(peer *net.UDPAddr, batch []*packet) (bool, error) {
 func (s *Sender) receive(out chan<- event) {
 	defer close(out)
 	var ancillary [256]byte
+	completion := unix.Msghdr{Control: &ancillary[0]}
 	var e event
 	var src unix.RawSockaddrInet4
 	v := unix.Iovec{Base: &e.data[0]}
@@ -122,8 +123,12 @@ func (s *Sender) receive(out chan<- event) {
 	msg.SetIovlen(1)
 	read := func(fd uintptr) bool {
 		for {
-			_, n, _, _, err := unix.Recvmsg(int(fd), nil, ancillary[:], unix.MSG_ERRQUEUE|unix.MSG_DONTWAIT)
-			if err == nil {
+			// This socket only needs ancillary data from the error queue.
+			// Reuse the descriptor and skip sockaddr and payload decoding.
+			completion.SetControllen(len(ancillary))
+			_, _, err := syscall.RawSyscall(unix.SYS_RECVMSG, fd, uintptr(unsafe.Pointer(&completion)), unix.MSG_ERRQUEUE|unix.MSG_DONTWAIT)
+			if err == 0 {
+				n := int(completion.Controllen)
 				for control := ancillary[:n]; len(control) > 0; {
 					h, data, rest, parseErr := unix.ParseOneSocketControlMessage(control)
 					if parseErr != nil {
@@ -142,7 +147,7 @@ func (s *Sender) receive(out chan<- event) {
 				continue
 			}
 			msg.Namelen = unix.SizeofSockaddrInet4
-			size, _, errno := syscall.Syscall(unix.SYS_RECVMSG, fd, uintptr(unsafe.Pointer(&msg)), unix.MSG_DONTWAIT)
+			size, _, errno := syscall.RawSyscall(unix.SYS_RECVMSG, fd, uintptr(unsafe.Pointer(&msg)), unix.MSG_DONTWAIT)
 			if errno == unix.EAGAIN {
 				return false
 			}
@@ -182,8 +187,8 @@ func routePayload(c *net.UDPConn) int {
 	return max(Payload, min(maxPayload, mtu-20-8-prefix))
 }
 
-// The sole reader peeks at the routing prefix and scatters directly into
-// the reassembly buffer. Control packets fit completely in the prefix.
+// Control packets fit completely in the prefix. A data packet scatters
+// into the header and an uncommitted region of the reassembly buffer.
 // A connected socket needs no source address. Keep the two iovecs on
 // the stack. The kernel consumes them synchronously before recvmsg returns.
 func receiveInto(fd uintptr, header, dst []byte, flags uintptr) (int, error) {
@@ -197,14 +202,67 @@ func receiveInto(fd uintptr, header, dst []byte, flags uintptr) (int, error) {
 		vec[1].SetLen(len(dst))
 		msg.SetIovlen(2)
 	}
-	n, _, errno := syscall.Syscall(unix.SYS_RECVMSG, fd, uintptr(unsafe.Pointer(&msg)), flags|unix.MSG_DONTWAIT|unix.MSG_TRUNC)
-	if errno != 0 {
-		return 0, errno
+	for {
+		n, _, errno := syscall.Syscall(unix.SYS_RECVMSG, fd, uintptr(unsafe.Pointer(&msg)), flags|unix.MSG_DONTWAIT|unix.MSG_TRUNC)
+		if errno == unix.EINTR {
+			continue
+		}
+		if errno != 0 {
+			return 0, errno
+		}
+		return int(n), nil
 	}
-	return int(n), nil
 }
 
+func (in *packetReader) fragment() Fragment {
+	h := in.header[:]
+	return Fragment{Seq: order.Uint64(h[tag:]), ID: order.Uint64(h[24:]), Index: order.Uint64(h[32:]), Total: order.Uint64(h[40:])}
+}
+
+// The read loop is the only writer to incomplete frames. After a successful
+// commit we can lend the next unseen full slot to recvmsg. Never lend a
+// short tail: an unrelated full-size datagram would be truncated.
 func (in *packetReader) read(fd uintptr) bool {
+	if m := in.m; m != nil && m.left > 0 {
+		i := in.f.Index + 1
+		size := in.client.payload
+		start := i * uint64(size)
+		if start+uint64(size) <= uint64(len(m.data)) && m.seen[i/64]&(1<<(i%64)) == 0 {
+			slot := m.data[start : start+uint64(size)]
+			n, err := receiveInto(fd, in.header[:], slot, 0)
+			if err == unix.EAGAIN {
+				return false
+			}
+			in.n, in.err, in.m = n, err, nil
+			if err != nil || n <= prefix {
+				return true
+			}
+			f := in.fragment()
+			if n > prefix+size || in.receiver.Has(f.Seq) || !in.client.k.valid(in.header[:], slot[:n-prefix]) {
+				in.n = 0
+				return true
+			}
+			// An interleaved or reordered fragment occupied our prediction.
+			// Move only that fragment. Its temporary slot remains unseen.
+			actual, dst, err := in.receiver.prepare(f, n-prefix, uint64(size))
+			if err == nil {
+				if &dst[0] != &slot[0] {
+					copy(dst, slot)
+				}
+				in.f, in.m = f, actual
+			} else {
+				in.n = 0
+				if err != ErrWindow {
+					in.err = err
+				}
+			}
+			return true
+		}
+	}
+	return in.peek(fd)
+}
+
+func (in *packetReader) peek(fd uintptr) bool {
 	h, c, r := in.header[:], in.client, in.receiver
 	n, err := receiveInto(fd, h, nil, unix.MSG_PEEK)
 	in.n, in.m, in.err = n, nil, err
@@ -212,7 +270,7 @@ func (in *packetReader) read(fd uintptr) bool {
 		return err != unix.EAGAIN
 	}
 	if n > prefix && n <= prefix+c.payload {
-		f := Fragment{Seq: order.Uint64(h[tag:]), ID: order.Uint64(h[24:]), Index: order.Uint64(h[32:]), Total: order.Uint64(h[40:])}
+		f := in.fragment()
 		if !r.Has(f.Seq) {
 			m, dst, err := r.prepare(f, n-prefix, uint64(c.payload))
 			if err == nil {

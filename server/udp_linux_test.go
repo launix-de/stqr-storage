@@ -17,6 +17,7 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -156,13 +157,13 @@ func TestUDPTransportComparison(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	a := s.cfg.Auth.BootstrapAdmin
-	for _, endpoint := range []string{ws.URL, udp, udp, ws.URL} {
+	for pass, endpoint := range []string{ws.URL, udp, udp, ws.URL} {
 		c, err := client.Dial(ctx, endpoint, a.Username, a.Password, client.BucketID(b.ID()), "fs")
 		if err != nil {
 			t.Fatal(err)
 		}
 		for i, n := range []int{4096, 65536, 1 << 20} {
-			id := client.ObjectID{byte(i + 1)}
+			id := client.ObjectID{byte(i + 1), byte(pass)}
 			data := bytes.Repeat([]byte{27}, n)
 			if _, err = c.Put(ctx, id, data, client.PutOptions{}); err != nil {
 				t.Fatal(err)
@@ -215,6 +216,48 @@ func TestUDPTransportComparison(t *testing.T) {
 				slices.Sort(times)
 				cpu := endCPU.Utime.Nano() + endCPU.Stime.Nano() - startCPU.Utime.Nano() - startCPU.Stime.Nano()
 				t.Logf("%s %s %d bytes %.1f MiB/s p50 %v p99 %v %d allocs/op %d B/op %d CPU us/op", endpoint, op, n, float64(count*n)/1048576/elapsed.Seconds(), times[count/2], times[count*99/100-1], (after.Mallocs-before.Mallocs)/uint64(count), (after.TotalAlloc-before.TotalAlloc)/uint64(count), cpu/int64(count)/1000)
+			}
+		}
+		// A fresh key and one overwrite for each transport. Mixing these
+		// layouts across passes biases the first transport in the pair.
+		id := client.ObjectID{7, byte(pass)}
+		data := make([]byte, 1<<20)
+		for version, layout := range []string{"fresh", "overwritten"} {
+			for i := range data {
+				data[i] = byte(i>>12) ^ byte(i) ^ byte(version)
+			}
+			if _, err = c.Put(ctx, id, data, client.PutOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			for _, workers := range []int{8, 32} {
+				const count = 2048
+				lat := make([]time.Duration, count)
+				var jobs sync.WaitGroup
+				start := time.Now()
+				for i := range workers {
+					jobs.Add(1)
+					go func() {
+						defer jobs.Done()
+						for j := i; j < count; j += workers {
+							off := j * 4096 % len(data)
+							now := time.Now()
+							got, _, e := c.GetRange(ctx, id, uint64(off), 4096)
+							lat[j] = time.Since(now)
+							if e != nil || !bytes.Equal(got, data[off:off+4096]) {
+								t.Errorf("range %d: %v", off, e)
+								return
+							}
+						}
+					}()
+				}
+				jobs.Wait()
+				elapsed := time.Since(start)
+				if t.Failed() {
+					c.Close()
+					return
+				}
+				slices.Sort(lat)
+				t.Logf("%s %s 4096 Q%d %.1f MiB/s p50 %v p99 %v", endpoint, layout, workers, float64(count)/256/elapsed.Seconds(), lat[count/2], lat[count*99/100])
 			}
 		}
 		c.Close()

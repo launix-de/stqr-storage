@@ -398,23 +398,23 @@ func (s *Server) serveSession(r *http.Request, p principal, reject func(int, err
 				return
 			}
 		}
-		if m.Opcode == 7 {
-			decoder := client.Decoder{B: m.Body}
-			id := decoder.ID()
-			if decoder.Done() != nil {
+		// A complete continuation always identifies its upload in the body.
+		// memory.parent is only needed for a partially read, rejected frame.
+		if m.Kind == client.Continuation || m.Opcode == 7 {
+			d := client.Decoder{B: m.Body}
+			parent := d.ID()
+			if d.Err != nil || (m.Opcode == 7 && d.Done() != nil) {
 				return
 			}
-			ws.cancelObjectContext(id)
-		}
-		// Frame admission counts callbacks waiting for their own parent as well
-		// as active staging. The paid FIFO itself never rejects scheduling gaps.
-		if m.Kind == client.Continuation || m.Opcode == 7 {
+			if m.Opcode == 7 {
+				ws.cancelObjectContext(parent)
+			}
 			if !ws.uploadFrames.tryReserve(ws.done, len(m.Body), maxPendingUploadFrames, maxPendingUploadFrameBytes) {
-				ws.rejectUploadMemoryOrdered(memory.parent)
+				ws.rejectUploadMemoryOrdered(parent)
 				ws.releaseInputMemory(m)
 				continue
 			}
-			ws.markUploadFrame(m, memory.parent)
+			ws.markUploadFrame(m, parent)
 			if !ws.enqueueRequest(m) {
 				return
 			}

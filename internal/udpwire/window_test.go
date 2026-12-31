@@ -145,3 +145,40 @@ func TestFragmentSpansStayImmutable(t *testing.T) {
 		t.Fatal("payload spans changed")
 	}
 }
+
+// Cross-checked with Python HKDF-SHA256 and OpenSSL AES-128-ECB + POLY1305.
+func TestPacketAuthenticator(t *testing.T) {
+	var k key
+	var h [prefix]byte
+	for i := range k.secret {
+		k.secret[i] = byte(i)
+		h[tag+i] = byte(i)
+	}
+	k.sign(h[:], []byte("stqr"), []byte("-test"))
+	want := [16]byte{0x57, 0x4c, 0xd2, 0x0b, 0x20, 0xcd, 0x42, 0x96, 0x02, 0xb6, 0x06, 0x3c, 0xc9, 0x57, 0x90, 0x70}
+	if [16]byte(h[:tag]) != want || !k.valid(h[:], []byte("stqr-test")) {
+		t.Fatal("packet authentication mismatch")
+	}
+}
+
+func TestCumulativeAndSparseReports(t *testing.T) {
+	var tx, rx key
+	var buf [reportSize]byte
+	w := NewWindow(Slots - 1)
+	for i, seq := range []uint64{Slots - 1, Slots + 1, Slots} {
+		if err := w.Mark(seq); err != nil {
+			t.Fatal(err)
+		}
+		p := w.report(&buf, &tx, uint64(i+1), 42)
+		if !rx.valid(p) || order.Uint64(p[len(p)-8:]) != 42 {
+			t.Fatal("invalid report")
+		}
+		if i == 1 {
+			if len(p) != reportSize || order.Uint64(p[40:]) != 2 {
+				t.Fatal("missing gap bitmap")
+			}
+		} else if len(p) != reportBase {
+			t.Fatal("redundant gap bitmap")
+		}
+	}
+}

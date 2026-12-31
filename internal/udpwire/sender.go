@@ -262,11 +262,11 @@ func (s *Sender) run() {
 				}
 				continue
 			}
-			if e.port != peer.Port || len(p) != reportSize {
+			if e.port != peer.Port || (len(p) != reportSize && len(p) != reportBase) {
 				continue
 			}
 			tick, lo, hi := order.Uint64(p[tag:]), order.Uint64(p[24:]), order.Uint64(p[32:])
-			if tick <= report || lo > hi || hi > next || hi < base {
+			if tick <= report || (len(p) == reportBase && lo != hi) || lo > hi || hi > next || hi < base {
 				continue
 			}
 			report = tick
@@ -295,7 +295,7 @@ func (s *Sender) run() {
 				base++
 			}
 			// Repair only once per echoed watermark, even with repeated sparse reports.
-			marker := order.Uint64(p[reportSize-8:])
+			marker := order.Uint64(p[len(p)-8:])
 			if ngaps > 0 && marker > lastRepair && marker <= round {
 				window = max(8, window/2)
 				lastRepair = round
@@ -319,6 +319,10 @@ func (s *Sender) run() {
 			var temp [5]*packet
 			batch := temp[:0]
 			for len(batch) < batchLimit && flight < window && next-base < Slots && m.offset < m.total {
+				if next == ^uint64(0) {
+					failed = ErrWindow
+					break
+				}
 				pkt := m.fragment(&s.k, next, payload)
 				ring[next%Slots] = pkt
 				next++
@@ -327,6 +331,9 @@ func (s *Sender) run() {
 				if payload > 2048 {
 					break
 				}
+			}
+			if failed != nil {
+				break
 			}
 			if m.offset < m.total {
 				queue = append(queue, m)
