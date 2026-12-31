@@ -48,6 +48,7 @@ impl<'a> Pages<'a> {
 pub fn copy(src: &Client, dst: &Client, since: u64, parallel: usize) -> Result<()> {
     let (send, recv) = sync_channel::<(ObjectId, Option<u64>)>(parallel * 2);
     let recv = std::sync::Arc::new(Mutex::new(recv));
+    let (mut scanned, mut copied, mut bytes, mut deleted) = (0u64, 0u64, 0u64, 0u64);
     std::thread::scope(|scope| -> Result<()> {
         let mut jobs = Vec::new();
         for _ in 0..parallel {
@@ -69,7 +70,7 @@ pub fn copy(src: &Client, dst: &Client, since: u64, parallel: usize) -> Result<(
             }));
         }
         drop(recv);
-        let merge = || -> Result<()> {
+        let mut merge = || -> Result<()> {
             let mut a = Pages::new(src, true);
             let mut b = Pages::new(dst, false);
             let (mut x, mut y) = (a.next()?, b.next()?);
@@ -77,13 +78,17 @@ pub fn copy(src: &Client, dst: &Client, since: u64, parallel: usize) -> Result<(
                 if let Some((id, _, _)) = y {
                     if x.is_none_or(|v| id < v.0) {
                         send.send((id, None))?;
+                        deleted += 1;
                         y = b.next()?;
                         continue;
                     }
                 }
                 let (id, n, g) = x.unwrap();
+                scanned += 1;
                 if y.is_none_or(|row| row.0 != id || row.1 != n) || g >= since {
                     send.send((id, Some(n)))?;
+                    copied += 1;
+                    bytes += n;
                 }
                 if y.is_some_and(|row| row.0 == id) {
                     y = b.next()?
@@ -99,6 +104,11 @@ pub fn copy(src: &Client, dst: &Client, since: u64, parallel: usize) -> Result<(
         }
         merged
     })?;
+    let start = std::time::Instant::now();
     dst.sync()?;
+    eprintln!(
+        "transfer scanned={scanned} copied={copied} bytes={bytes} deleted={deleted} sync_ms={:.3}",
+        start.elapsed().as_secs_f64() * 1000.0
+    );
     Ok(())
 }

@@ -125,3 +125,36 @@ are deletable by the archive operator. They provide no WORM guarantee.
 cargo test --locked --manifest-path tools/stqr-backup/Cargo.toml
 go test -tags rustintegration ./server -run '^TestRust(Protocol|PullBackup)$' -count=1
 ```
+
+## End-to-end benchmark
+
+Run from the repository root. Set `TMPDIR` to an absolute directory on the
+device under test. The tests use disposable volumes on that filesystem.
+The largest case needs space for three 2 GiB copies plus metadata. Each
+case starts three separate single-node servers on loopback. The source
+account has background priority. There is no SSH or replication in this test.
+
+```sh
+cargo build --release --locked --manifest-path tools/stqr-backup/Cargo.toml
+mkdir -p tools/stqr-backup/target/bench-tmp
+TMPDIR="$PWD/tools/stqr-backup/target/bench-tmp" go test -tags backupbench ./server \
+  -run '^TestRustBackupThroughput$/^(512.*|50000.*)$' -count=3 -timeout=25m -v
+# Optional large-object comparison. Choose a tmpfs with enough free space.
+TMPDIR=/dev/shm go test -tags backupbench ./server \
+  -run '^TestRustBackupThroughput$/^128.*$' -count=3 -timeout=25m -v
+```
+
+Each `MEASURE` line identifies object count, bytes per object and worker
+count. Wall time covers a fresh release CLI process from start through exit.
+It includes authentication, a per-bucket COW cut on backup, paged inventory,
+transfer, destination sync and catalog updates. The first run also creates
+the daily archive snapshot. Preparing and syncing the source fixture and
+verifying restored data happen outside the timer. No caches are flushed.
+
+Compare the median of three fresh fixtures per case. Use MiB/s for full
+copies and restores, and elapsed time for idle and delta runs. Rates use
+logical object bytes. The transfer counters count successful work after all
+workers have joined. They exclude transport framing, retries and metadata.
+The test requires zero copies on the unchanged pass and five copies on the
+same-length overwrite pass. It restores to a third server and checks the
+five changed objects and five unchanged neighbours against the source.
