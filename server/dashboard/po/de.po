@@ -1,0 +1,2655 @@
+# STQR dashboard
+# SPDX-License-Identifier: GPL-3.0-only
+msgid ""
+msgstr ""
+"Project-Id-Version: STQR\n"
+"PO-Revision-Date: 2026-12-31 00:00+0000\n"
+"Last-Translator: STQR contributors\n"
+"Language-Team: STQR\n"
+"Language: de\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+msgid "(deaktiviert)"
+msgstr "(deaktiviert)"
+
+msgid "(offline)"
+msgstr "(offline)"
+
+msgid "1 Node"
+msgstr "1 Node"
+
+msgid "1M (Blockdevices)"
+msgstr "1M (Blockdevices)"
+
+msgid "ACL speichern"
+msgstr "ACL speichern"
+
+msgid "ADMIN CONSOLE"
+msgstr "VERWALTUNG"
+
+msgid "Abbrechen"
+msgstr "Abbrechen"
+
+msgid "Abmelden"
+msgstr "Abmelden"
+
+msgid "Abrechnung"
+msgstr "Abrechnung"
+
+msgid "Access Key"
+msgstr "Zugriffsschlüssel"
+
+msgid "Admin-Dateivolume: wächst bei Platzbedarf automatisch. Die Startgröße ist keine Obergrenze."
+msgstr "Admin-Dateivolume: wächst bei Platzbedarf automatisch. Die Startgröße ist keine Obergrenze."
+
+msgid "Admin-Volume Startgröße"
+msgstr "Admin-Volume Startgröße"
+
+msgid "Administrator"
+msgstr "Administrator"
+
+msgid "Administratoren haben Zugriff auf alle Buckets."
+msgstr "Administratoren haben Zugriff auf alle Buckets."
+
+msgid "Administratoren haben immer Zugriff. Schreiben schließt Lesen immer ein. Änderungen an Freigaben werden sofort gespeichert."
+msgstr "Administratoren haben immer Zugriff. Schreiben schließt Lesen immer ein. Änderungen an Freigaben werden sofort gespeichert."
+
+msgid "Administratoren verwalten die Node. Benutzer erhalten Zugriff auf freigegebene Buckets."
+msgstr "Administratoren verwalten die Node. Benutzer erhalten Zugriff auf freigegebene Buckets."
+
+msgid "Aktionen"
+msgstr "Aktionen"
+
+msgid "Aktiv"
+msgstr "Aktiv"
+
+msgid "Aktiv · v{0}"
+msgstr "Aktiv · v{0}"
+
+msgid "Aktualisieren"
+msgstr "Aktualisieren"
+
+msgid "Aktuell genutzt: {0} von {1}. Arbeitsspeicher dieser Node: {2}. Mindestens 16 MiB pro Node."
+msgstr "Aktuell genutzt: {0} von {1}. Arbeitsspeicher dieser Node: {2}. Mindestens 16 MiB pro Node."
+
+msgid "Aktuell sind höchstens {0} möglich. Bitte verfügbaren Platz erneut prüfen."
+msgstr "Aktuell sind höchstens {0} möglich. Bitte verfügbaren Platz erneut prüfen."
+
+msgid "Alle"
+msgstr "Alle"
+
+msgid "Alle Admins"
+msgstr "Alle Admins"
+
+msgid "Alle Datenvolumes müssen aktiv und leer sein."
+msgstr "Alle Datenvolumes müssen aktiv und leer sein."
+
+msgid "Alle Größen sind physische Bytes."
+msgstr "Alle Größen sind physische Bytes."
+
+msgid "Alle Konten im Cluster"
+msgstr "Alle Konten im Cluster"
+
+msgid "Alle Nodes gemeinsam beenden. Persistente Daten bleiben erhalten; RAM-Inhalte gehen bei einem vollständigen Neustart verloren."
+msgstr "Alle Nodes gemeinsam beenden. Persistente Daten bleiben erhalten; RAM-Inhalte gehen bei einem vollständigen Neustart verloren."
+
+msgid "Alle Nodes und Volumes an einem Ort. Änderungen werden live übertragen."
+msgstr "Alle Nodes und Volumes an einem Ort. Änderungen werden live übertragen."
+
+msgid "Alle Werte sind Bytes. Das Admin-Dateivolume wächst automatisch; die Startgröße ist kein festes Limit."
+msgstr "Alle Werte sind Bytes. Das Admin-Dateivolume wächst automatisch; die Startgröße ist kein festes Limit."
+
+msgid "Alt-Bucket als CoW-Snapshot sichern"
+msgstr "Alt-Bucket als CoW-Snapshot sichern"
+
+msgid "Alt-Bucket umbenennen"
+msgstr "Alt-Bucket umbenennen"
+
+msgid "Alte Freigaben sperren"
+msgstr "Alte Freigaben sperren"
+
+msgid "Alte ID aus Katalog lösen"
+msgstr "Alte ID aus Katalog lösen"
+
+msgid "Alte ID freigeben"
+msgstr "Alte ID freigeben"
+
+msgid "Anhängen"
+msgstr "Anhängen"
+
+msgid "Anlegen"
+msgstr "Anlegen"
+
+msgid "Anmelden"
+msgstr "Anmelden"
+
+msgid "Anmeldung an der Zielnode fehlgeschlagen; ein Administratorkonto ist erforderlich."
+msgstr "Anmeldung an der Zielnode fehlgeschlagen; ein Administratorkonto ist erforderlich."
+
+msgid "Anmeldung nicht möglich."
+msgstr "Anmeldung nicht möglich."
+
+msgid "Antwort auf ungesendete Operation"
+msgstr "Antwort auf ungesendete Operation"
+
+msgid "Antwort der Zielnode konnte nicht gelesen werden."
+msgstr "Antwort der Zielnode konnte nicht gelesen werden."
+
+msgid "Antwort-Opcode stimmt nicht"
+msgstr "Antwort-Opcode stimmt nicht"
+
+msgid "Anzahl der Kopien"
+msgstr "Anzahl der Kopien"
+
+msgid "Anzeigename"
+msgstr "Anzeigename"
+
+msgid "Arbeitsspeicher"
+msgstr "Arbeitsspeicher"
+
+msgid "Arbeitsspeicher wird ermittelt …"
+msgstr "Arbeitsspeicher wird ermittelt …"
+
+msgid "Arbeitsspeicherlimit gespeichert."
+msgstr "Arbeitsspeicherlimit gespeichert."
+
+msgid "Auf dem Volume-Dateisystem sind weniger als 256K verfügbar."
+msgstr "Auf dem Volume-Dateisystem sind weniger als 256K verfügbar."
+
+msgid "Auf jeder Node"
+msgstr "Auf jeder Node"
+
+msgid "Ausgehängt"
+msgstr "Ausgehängt"
+
+msgid "Ausgeschieden"
+msgstr "Ausgeschieden"
+
+msgid "Ausgeschlossen"
+msgstr "Ausgeschlossen"
+
+msgid "Ausgewählte Volumes übernehmen"
+msgstr "Ausgewählte Volumes übernehmen"
+
+msgid "Aushängen & entfernen"
+msgstr "Aushängen & entfernen"
+
+msgid "Aushängen ↗"
+msgstr "Aushängen ↗"
+
+msgid "Ausschließen"
+msgstr "Ausschließen"
+
+msgid "Ausschließlich auf dieser Node vorhandene Daten gehen verloren. Für einen vorübergehenden Neustart nutze stattdessen Wartung."
+msgstr "Ausschließlich auf dieser Node vorhandene Daten gehen verloren. Für einen vorübergehenden Neustart nutze stattdessen Wartung."
+
+msgid "Ausschluss beim Wiederanlauf rekonstruiert"
+msgstr "Ausschluss beim Wiederanlauf rekonstruiert"
+
+msgid "Ausschluss fehlgeschlagen ({0})."
+msgstr "Ausschluss fehlgeschlagen ({0})."
+
+msgid "Ausschluss läuft. Der Abschluss wird geprüft."
+msgstr "Ausschluss läuft. Der Abschluss wird geprüft."
+
+msgid "Ausschlussauftrag vor Bindung unterbrochen"
+msgstr "Ausschlussauftrag vor Bindung unterbrochen"
+
+msgid "Ausstehend"
+msgstr "Ausstehend"
+
+msgid "Automatisch"
+msgstr "Automatisch"
+
+msgid "BENUTZERKONTINGENT"
+msgstr "BENUTZERKONTINGENT"
+
+msgid "BUCKET MANAGEMENT"
+msgstr "BUCKET-VERWALTUNG"
+
+msgid "Bearbeiten"
+msgstr "Bearbeiten"
+
+msgid "Begrenzt die RAM-Volumes dieser Node; 0 nutzt den freien System-RAM. Neustart erforderlich."
+msgstr "Begrenzt die RAM-Volumes dieser Node; 0 nutzt den freien System-RAM. Neustart erforderlich."
+
+msgid "Bei verschlüsselten Buckets werden zuerst alle Freigabeschlüssel im Browser mit dem bisherigen und neuen Passwort neu verpackt. Danach wird das Kontopasswort geändert."
+msgstr "Bei verschlüsselten Buckets werden zuerst alle Freigabeschlüssel im Browser mit dem bisherigen und neuen Passwort neu verpackt. Danach wird das Kontopasswort geändert."
+
+msgid "Beim Formatieren gehen vorhandene Daten verloren."
+msgstr "Beim Formatieren gehen vorhandene Daten verloren."
+
+msgid "Beim ersten Start findest du die Zugangsdaten in deiner Node-Konfiguration unter"
+msgstr "Beim ersten Start findest du die Zugangsdaten in deiner Node-Konfiguration unter"
+
+msgid "Beitreten"
+msgstr "Beitreten"
+
+msgid "Beitritt"
+msgstr "Beitritt"
+
+msgid "Beitritt erfordert eine Node ohne Anwendungs-Buckets."
+msgstr "Beitritt erfordert eine Node ohne Anwendungs-Buckets."
+
+msgid "Beitritt ist nur auf einer eigenständigen Node verfügbar."
+msgstr "Beitritt ist nur auf einer eigenständigen Node verfügbar."
+
+msgid "Beitritt konnte nicht vorbereitet werden ("
+msgstr "Beitritt konnte nicht vorbereitet werden ("
+
+msgid "Beitritt läuft. Die Node wartet auf die Aufnahme durch den Cluster …"
+msgstr "Beitritt läuft. Die Node wartet auf die Aufnahme durch den Cluster …"
+
+msgid "Beitritt läuft. Diese Node wartet auf die Aufnahme durch den Cluster. Anschließend kannst du dich mit einem Administratorkonto des Zielclusters anmelden."
+msgstr "Beitritt läuft. Diese Node wartet auf die Aufnahme durch den Cluster. Anschließend kannst du dich mit einem Administratorkonto des Zielclusters anmelden."
+
+msgid "Beitritt nicht möglich ("
+msgstr "Beitritt nicht möglich ("
+
+msgid "Belegt"
+msgstr "Belegt"
+
+msgid "Belegung des COW-Verbunds noch nicht als Statistik verfügbar"
+msgstr "Belegung des COW-Verbunds noch nicht als Statistik verfügbar"
+
+msgid "Belegung einer zuständigen Node nicht verfügbar"
+msgstr "Belegung einer zuständigen Node nicht verfügbar"
+
+msgid "Belegung nicht verfügbar"
+msgstr "Belegung nicht verfügbar"
+
+msgid "Belegung nicht verfügbar · {0}"
+msgstr "Belegung nicht verfügbar · {0}"
+
+msgid "Belegung während des Placement-Wechsels noch nicht verfügbar"
+msgstr "Belegung während des Placement-Wechsels noch nicht verfügbar"
+
+msgid "Benutzer"
+msgstr "Benutzer"
+
+msgid "Benutzer auswählen"
+msgstr "Benutzer auswählen"
+
+msgid "Benutzer durchsuchen"
+msgstr "Benutzer durchsuchen"
+
+msgid "Benutzer entfernen"
+msgstr "Benutzer entfernen"
+
+msgid "Benutzer freigeben"
+msgstr "Benutzer freigeben"
+
+msgid "Benutzer nicht gefunden."
+msgstr "Benutzer nicht gefunden."
+
+msgid "Benutzer suchen"
+msgstr "Benutzer suchen"
+
+msgid "Benutzer werden geladen …"
+msgstr "Benutzer werden geladen …"
+
+msgid "Benutzerdefiniert ("
+msgstr "Benutzerdefiniert ("
+
+msgid "Benutzerfreigaben verpacken"
+msgstr "Benutzerfreigaben verpacken"
+
+msgid "Benutzerkonten"
+msgstr "Benutzerkonten"
+
+msgid "Benutzerkonten und Passwörter an einem Ort verwalten."
+msgstr "Benutzerkonten und Passwörter an einem Ort verwalten."
+
+msgid "Benutzerkonto"
+msgstr "Benutzerkonto"
+
+msgid "Benutzername"
+msgstr "Benutzername"
+
+msgid "Benutzername oder Passwort ist nicht korrekt."
+msgstr "Benutzername oder Passwort ist nicht korrekt."
+
+msgid "Benutzerzugriffe"
+msgstr "Benutzerzugriffe"
+
+msgid "Bereit"
+msgstr "Bereit"
+
+msgid "Bestehend: {0}"
+msgstr "Bestehend: {0}"
+
+msgid "Bestehende Einstellung"
+msgstr "Bestehende Einstellung"
+
+msgid "Bestehender Benutzer"
+msgstr "Bestehender Benutzer"
+
+msgid "Bestätigen"
+msgstr "Bestätigen"
+
+msgid "Betriebs- und garantierte Reserve"
+msgstr "Betriebs- und garantierte Reserve"
+
+msgid "Betriebsreserve"
+msgstr "Betriebsreserve"
+
+msgid "Bildvorschau bis 8 MiB. Die vollständige Payload steht als Download bereit."
+msgstr "Bildvorschau bis 8 MiB. Die vollständige Payload steht als Download bereit."
+
+msgid "Bis zu 72 UTF-8-Bytes."
+msgstr "Bis zu 72 UTF-8-Bytes."
+
+msgid "Bisher"
+msgstr "Bisher"
+
+msgid "Bisher {0} · zusätzlich verfügbar {1} · maximal {2}. K/M/G/T/P = 1024er-Schritte; 4-KiB-Ausrichtung. Bestehende Objekte und die Volume-ID bleiben erhalten."
+msgstr "Bisher {0} · zusätzlich verfügbar {1} · maximal {2}. K/M/G/T/P = 1024er-Schritte; 4-KiB-Ausrichtung. Bestehende Objekte und die Volume-ID bleiben erhalten."
+
+msgid "Bisheriges Passwort (für verschlüsselte Buckets)"
+msgstr "Bisheriges Passwort (für verschlüsselte Buckets)"
+
+msgid "Bitte die unterbrochene Änderung mit demselben neuen Passwort fortsetzen."
+msgstr "Bitte die unterbrochene Änderung mit demselben neuen Passwort fortsetzen."
+
+msgid "Bitte ein verfügbares Device auswählen."
+msgstr "Bitte ein verfügbares Device auswählen."
+
+msgid "Bitte eine Größe wie 50M, 2G oder 0 eingeben."
+msgstr "Bitte eine Größe wie 50M, 2G oder 0 eingeben."
+
+msgid "Bitte eine Größe wie 50M, 2G oder 52428800 eingeben."
+msgstr "Bitte eine Größe wie 50M, 2G oder 52428800 eingeben."
+
+msgid "Bitte eine Placement Group auswählen."
+msgstr "Bitte eine Placement Group auswählen."
+
+msgid "Bitte eine ganze Kopienzahl zwischen 1 und 65535 eingeben."
+msgstr "Bitte eine ganze Kopienzahl zwischen 1 und 65535 eingeben."
+
+msgid "Bitte eine gültige HTTP-URI der Zielnode eingeben."
+msgstr "Bitte eine gültige HTTP-URI der Zielnode eingeben."
+
+msgid "Bitte eine nichtnegative ganze Bytezahl eingeben."
+msgstr "Bitte eine nichtnegative ganze Bytezahl eingeben."
+
+msgid "Bitte einen Prozentwert von 1 bis 50 eingeben."
+msgstr "Bitte einen Prozentwert von 1 bis 50 eingeben."
+
+msgid "Bitte einen ganzzahligen Prozentwert von 1 bis 50 eingeben."
+msgstr "Bitte einen ganzzahligen Prozentwert von 1 bis 50 eingeben."
+
+msgid "Bitte mindestens ein Volume auswählen."
+msgstr "Bitte mindestens ein Volume auswählen."
+
+msgid "Blacklist"
+msgstr "Sperrliste"
+
+msgid "Blacklist (ausschließen)"
+msgstr "Blacklist (ausschließen)"
+
+msgid "Bleibt für diesen Bucket geschützt."
+msgstr "Bleibt für diesen Bucket geschützt."
+
+msgid "Blockdevices · {0}"
+msgstr "Blockdevices · {0}"
+
+msgid "Bootstrap-Admin"
+msgstr "Bootstrap-Admin"
+
+msgid "Bucket Ende-zu-Ende verschlüsseln"
+msgstr "Bucket Ende-zu-Ende verschlüsseln"
+
+msgid "Bucket anlegen"
+msgstr "Bucket anlegen"
+
+msgid "Bucket entsperren"
+msgstr "Bucket entsperren"
+
+msgid "Bucket ist angelegt."
+msgstr "Bucket ist angelegt."
+
+msgid "Bucket kopieren"
+msgstr "Bucket kopieren"
+
+msgid "Bucket löschen"
+msgstr "Bucket löschen"
+
+msgid "Bucket sperren"
+msgstr "Bucket sperren"
+
+msgid "Bucket umbenennen"
+msgstr "Bucket umbenennen"
+
+msgid "Bucket wird gelöscht."
+msgstr "Bucket wird gelöscht."
+
+msgid "Bucket wird umgestellt."
+msgstr "Bucket wird umgestellt."
+
+msgid "Bucket wurde angelegt."
+msgstr "Bucket wurde angelegt."
+
+msgid "Bucket wurde entsperrt."
+msgstr "Bucket wurde entsperrt."
+
+msgid "Bucket wurde gesperrt."
+msgstr "Bucket wurde gesperrt."
+
+msgid "Bucket wurde kopiert. Benutzerfreigaben können jetzt eingerichtet werden."
+msgstr "Bucket wurde kopiert. Benutzerfreigaben können jetzt eingerichtet werden."
+
+msgid "Bucket wurde umbenannt."
+msgstr "Bucket wurde umbenannt."
+
+msgid "Bucket „{0}“ ist noch nicht mit dem neuen Passwort erreichbar."
+msgstr "Bucket „{0}“ ist noch nicht mit dem neuen Passwort erreichbar."
+
+msgid "Bucket „{0}“ ist verschlüsselt."
+msgstr "Bucket „{0}“ ist verschlüsselt."
+
+msgid "Bucket „{0}“ kann mit keinem der beiden Passwörter geöffnet werden."
+msgstr "Bucket „{0}“ kann mit keinem der beiden Passwörter geöffnet werden."
+
+msgid "Bucket „{0}“ konnte nicht gelöscht werden: {1}"
+msgstr "Bucket „{0}“ konnte nicht gelöscht werden: {1}"
+
+msgid "Bucket-Bereinigung"
+msgstr "Bucket-Bereinigung"
+
+msgid "Bucket-Einstellungen gespeichert."
+msgstr "Bucket-Einstellungen gespeichert."
+
+msgid "Bucket-Kontingent"
+msgstr "Bucket-Kontingent"
+
+msgid "Bucket-Name"
+msgstr "Bucket-Name"
+
+msgid "Bucket-Name kopieren"
+msgstr "Bucket-Name kopieren"
+
+msgid "Bucket-Name kopiert"
+msgstr "Bucket-Name kopiert"
+
+msgid "Bucket-Schlüssel"
+msgstr "Bucket-Schlüssel"
+
+msgid "Bucket-Schlüssel öffnen"
+msgstr "Bucket-Schlüssel öffnen"
+
+msgid "Bucket-Statistik einer zuständigen Node fehlt"
+msgstr "Bucket-Statistik einer zuständigen Node fehlt"
+
+msgid "Bucket-Verschlüsselung fortsetzen"
+msgstr "Bucket-Verschlüsselung fortsetzen"
+
+msgid "Bucket-Verschlüsselung läuft"
+msgstr "Bucket-Verschlüsselung läuft"
+
+msgid "Bucket-Verschlüsselung vorbereiten"
+msgstr "Bucket-Verschlüsselung vorbereiten"
+
+msgid "Buckets"
+msgstr "Buckets"
+
+msgid "Buckets durchsuchen"
+msgstr "Buckets durchsuchen"
+
+msgid "Buckets durchsuchen …"
+msgstr "Buckets durchsuchen …"
+
+msgid "Buckets löschen, die nur diesem User gehören"
+msgstr "Buckets löschen, die nur diesem User gehören"
+
+msgid "Buckets werden geladen …"
+msgstr "Buckets werden geladen …"
+
+msgid "Bytes"
+msgstr "Bytes"
+
+msgid "CLUSTER BEITRETEN"
+msgstr "CLUSTER BEITRETEN"
+
+msgid "CLUSTER RECOVERY"
+msgstr "CLUSTER-WIEDERHERSTELLUNG"
+
+msgid "Cluster herunterfahren"
+msgstr "Cluster herunterfahren"
+
+msgid "Cluster-Administrator"
+msgstr "Cluster-Administrator"
+
+msgid "Cluster-ID"
+msgstr "Cluster-ID"
+
+msgid "Cluster-Shutdown wurde angefordert."
+msgstr "Cluster-Shutdown wurde angefordert."
+
+msgid "Clusteränderung"
+msgstr "Clusteränderung"
+
+msgid "DIESE NODE"
+msgstr "DIESE NODE"
+
+msgid "DU"
+msgstr "DU"
+
+msgid "Das Admin-Volume bleibt für Systemdaten eingebunden"
+msgstr "Das Admin-Volume bleibt für Systemdaten eingebunden"
+
+msgid "Das Byte-Budget ist zu groß."
+msgstr "Das Byte-Budget ist zu groß."
+
+msgid "Das Gerät hat mehrere Namen. Bitte zuerst die unterbrochene Umbenennung abschließen."
+msgstr "Das Gerät hat mehrere Namen. Bitte zuerst die unterbrochene Umbenennung abschließen."
+
+msgid "Das Initialpasswort aus stqr.yaml ist noch aktiv."
+msgstr "Das Initialpasswort aus stqr.yaml ist noch aktiv."
+
+msgid "Das Passwort bleibt in diesem Browser und wird nicht an den Server gesendet."
+msgstr "Das Passwort bleibt in diesem Browser und wird nicht an den Server gesendet."
+
+msgid "Das Passwort darf maximal 72 UTF-8-Bytes lang sein."
+msgstr "Das Passwort darf maximal 72 UTF-8-Bytes lang sein."
+
+msgid "Das Passwort passt nicht zum Benutzerkonto."
+msgstr "Das Passwort passt nicht zum Benutzerkonto."
+
+msgid "Das Root-Objekt ist kein gültiges Verzeichnis."
+msgstr "Das Root-Objekt ist kein gültiges Verzeichnis."
+
+msgid "Das bestehende Budget ist größer als der freie Speicher. Es kann unverändert bleiben."
+msgstr "Das bestehende Budget ist größer als der freie Speicher. Es kann unverändert bleiben."
+
+msgid "Das bisherige Passwort passt nicht zum Benutzerkonto."
+msgstr "Das bisherige Passwort passt nicht zum Benutzerkonto."
+
+msgid "Das eigene Benutzerkonto wurde nicht gefunden."
+msgstr "Das eigene Benutzerkonto wurde nicht gefunden."
+
+msgid "Das eigene Konto kann nicht gelöscht werden"
+msgstr "Das eigene Konto kann nicht gelöscht werden"
+
+msgid "Das eigene Konto kann nicht gelöscht werden."
+msgstr "Das eigene Konto kann nicht gelöscht werden."
+
+msgid "Das gemeinsame Budget gilt für alle mit dem Benutzernamen-Präfix angelegten Buckets. 0 ist ein Null-Byte-Budget und sperrt neue Buckets sowie zusätzlichen Speicher. Dafür muss die bisherige logische Nutzung 0 sein."
+msgstr "Das gemeinsame Budget gilt für alle mit dem Benutzernamen-Präfix angelegten Buckets. 0 ist ein Null-Byte-Budget und sperrt neue Buckets sowie zusätzlichen Speicher. Dafür muss die bisherige logische Nutzung 0 sein."
+
+msgid "Das physische Device ist noch nicht größer als das Volume. Zuerst z. B. das LVM-LV erweitern und anschließend hier erneut prüfen."
+msgstr "Das physische Device ist noch nicht größer als das Volume. Zuerst z. B. das LVM-LV erweitern und anschließend hier erneut prüfen."
+
+msgid "Datei"
+msgstr "Datei"
+
+msgid "Datei wurde während des Lesens geändert. Bitte erneut laden."
+msgstr "Datei wurde während des Lesens geändert. Bitte erneut laden."
+
+msgid "Datei, ungemountetes Blockdevice oder RAM"
+msgstr "Datei, ungemountetes Blockdevice oder RAM"
+
+msgid "Dateien anklicken zum Herunterladen. Ordner erstellen, Umbenennen, Hochladen und Löschen sind für eine spätere Version geplant."
+msgstr "Dateien anklicken zum Herunterladen. Ordner erstellen, Umbenennen, Hochladen und Löschen sind für eine spätere Version geplant."
+
+msgid "Dateien · {0}"
+msgstr "Dateien · {0}"
+
+msgid "Dateiname"
+msgstr "Dateiname"
+
+msgid "Dateiname suchen …"
+msgstr "Dateiname suchen …"
+
+msgid "Dateiname: 1–32 Bytes, ohne Schrägstrich oder Nullbyte."
+msgstr "Dateiname: 1–32 Bytes, ohne Schrägstrich oder Nullbyte."
+
+msgid "Dateisystem verfügbar (df): {0}. K/M/G/T/P = 1024er-Schritte."
+msgstr "Dateisystem verfügbar (df): {0}. K/M/G/T/P = 1024er-Schritte."
+
+msgid "Dateisystem-Objekt wurde entfernt."
+msgstr "Dateisystem-Objekt wurde entfernt."
+
+msgid "Dateisystem-Transaktion hat sich geändert. Bitte erneut laden."
+msgstr "Dateisystem-Transaktion hat sich geändert. Bitte erneut laden."
+
+msgid "Dateisystem-Transaktion wurde gerade abgeschlossen; bitte erneut laden."
+msgstr "Dateisystem-Transaktion wurde gerade abgeschlossen; bitte erneut laden."
+
+msgid "Dateivolume"
+msgstr "Dateivolume"
+
+msgid "Daten migrieren & Node entfernen"
+msgstr "Daten migrieren & Node entfernen"
+
+msgid "Datenträger formatieren"
+msgstr "Datenträger formatieren"
+
+msgid "Datenträger nicht zugeordnet"
+msgstr "Datenträger nicht zugeordnet"
+
+msgid "Datenträger prüfen & vormerken"
+msgstr "Datenträger prüfen & vormerken"
+
+msgid "Datenträger unverändert freigegeben."
+msgstr "Datenträger unverändert freigegeben."
+
+msgid "Datenverzeichnis"
+msgstr "Datenverzeichnis"
+
+msgid "Deaktiviert"
+msgstr "Deaktiviert"
+
+msgid "Defekte Node dauerhaft ausschließen"
+msgstr "Defekte Node dauerhaft ausschließen"
+
+msgid "Defekte Node mit Datenträgern ersetzen"
+msgstr "Defekte Node mit Datenträgern ersetzen"
+
+msgid "Defekte Node ohne Datenträger entfernen"
+msgstr "Defekte Node ohne Datenträger entfernen"
+
+msgid "Dein Speicher. Im Überblick."
+msgstr "Dein Speicher. Im Überblick."
+
+msgid "Deine Node. Deine Einstellungen."
+msgstr "Deine Node. Deine Einstellungen."
+
+msgid "Der Auftrag läuft noch. Bitte denselben Auftrag erneut prüfen; die Operations-ID bleibt erhalten."
+msgstr "Der Auftrag läuft noch. Bitte denselben Auftrag erneut prüfen; die Operations-ID bleibt erhalten."
+
+msgid "Der Benutzer für den Migrationsschlüssel ist nicht verfügbar."
+msgstr "Der Benutzer für den Migrationsschlüssel ist nicht verfügbar."
+
+msgid "Der Bucket ist bereits angelegt. Ohne erfolgreiche Initialisierung fortfahren und den Dialog schließen?"
+msgstr "Der Bucket ist bereits angelegt. Ohne erfolgreiche Initialisierung fortfahren und den Dialog schließen?"
+
+msgid "Der Bucket und alle darin gespeicherten Objekte werden gelöscht."
+msgstr "Der Bucket und alle darin gespeicherten Objekte werden gelöscht."
+
+msgid "Der Bucket-Name ist für das Suffix „-encrypting“ zu lang."
+msgstr "Der Bucket-Name ist für das Suffix „-encrypting“ zu lang."
+
+msgid "Der Datenträger ist unbekannt, beschädigt oder gehört zu einem anderen Cluster. Er wurde unverändert freigegeben."
+msgstr "Der Datenträger ist unbekannt, beschädigt oder gehört zu einem anderen Cluster. Er wurde unverändert freigegeben."
+
+msgid "Der Name muss 1 bis 255 UTF-8-Bytes lang sein."
+msgstr "Der Name muss 1 bis 255 UTF-8-Bytes lang sein."
+
+msgid "Der Volume-Filter wurde geändert. Bitte zuerst die PG prüfen."
+msgstr "Der Volume-Filter wurde geändert. Bitte zuerst die PG prüfen."
+
+msgid "Der Zielbucket ist angelegt. Kopieren erneut versuchen: {0}"
+msgstr "Der Zielbucket ist angelegt. Kopieren erneut versuchen: {0}"
+
+msgid "Der Zielname ist bereits belegt."
+msgstr "Der Zielname ist bereits belegt."
+
+msgid "Der neue Benutzer ist nicht mehr vorhanden."
+msgstr "Der neue Benutzer ist nicht mehr vorhanden."
+
+msgid "Details"
+msgstr "Details"
+
+msgid "Details für {0}"
+msgstr "Details für {0}"
+
+msgid "Device auswählen …"
+msgstr "Device auswählen …"
+
+msgid "Die Benutzerfreigabe fehlt noch:"
+msgstr "Die Benutzerfreigabe fehlt noch:"
+
+msgid "Die Datenbereiche bleiben bis zur Übernahme der geretteten Volumes gesperrt. Binde die Datenträger anschließend auf einer verbleibenden oder neuen Node ein."
+msgstr "Die Datenbereiche bleiben bis zur Übernahme der geretteten Volumes gesperrt. Binde die Datenträger anschließend auf einer verbleibenden oder neuen Node ein."
+
+msgid "Die Größe muss ein Vielfaches von 4096 Bytes sein (4 KiB)."
+msgstr "Die Größe muss ein Vielfaches von 4096 Bytes sein (4 KiB)."
+
+msgid "Die Größe muss mindestens {0} betragen und in int64 passen."
+msgstr "Die Größe muss mindestens {0} betragen und in int64 passen."
+
+msgid "Die Identitäten sind unveränderlich. Das initiale Passwort steht in der geschützten YAML-Datei; Accounts mit Passwort-Hashes liegen im Admin-Volume."
+msgstr "Die Identitäten sind unveränderlich. Das initiale Passwort steht in der geschützten YAML-Datei; Accounts mit Passwort-Hashes liegen im Admin-Volume."
+
+msgid "Die Konfiguration wurde zwischenzeitlich geändert. Bitte schließen und erneut öffnen."
+msgstr "Die Konfiguration wurde zwischenzeitlich geändert. Bitte schließen und erneut öffnen."
+
+msgid "Die Node führt bereits einen Beitritt oder eine Wartung aus."
+msgstr "Die Node führt bereits einen Beitritt oder eine Wartung aus."
+
+msgid "Die Node gehört bereits zu einem Cluster."
+msgstr "Die Node gehört bereits zu einem Cluster."
+
+msgid "Die Node ist gestoppt oder vom Client- und Peer-Netz getrennt."
+msgstr "Die Node ist gestoppt oder vom Client- und Peer-Netz getrennt."
+
+msgid "Die Node kann ihrem eigenen Cluster nicht beitreten."
+msgstr "Die Node kann ihrem eigenen Cluster nicht beitreten."
+
+msgid "Die Node muss online und im normalen Betriebszustand sein."
+msgstr "Die Node muss online und im normalen Betriebszustand sein."
+
+msgid "Die Node wartet auf die Aufnahme durch den Cluster. Bitte anschließend mit dem Zielkonto anmelden."
+msgstr "Die Node wartet auf die Aufnahme durch den Cluster. Bitte anschließend mit dem Zielkonto anmelden."
+
+msgid "Die Placement Group legt die Storage-Einstellungen und die minimale Kopienzahl fest. Für diesen Bucket sind mehr Kopien möglich."
+msgstr "Die Placement Group legt die Storage-Einstellungen und die minimale Kopienzahl fest. Für diesen Bucket sind mehr Kopien möglich."
+
+msgid "Die Protokollversion der Zielnode unterstützt diesen Dashboard-Beitritt nicht."
+msgstr "Die Protokollversion der Zielnode unterstützt diesen Dashboard-Beitritt nicht."
+
+msgid "Die Schlüssel verwenden die vorhandenen Bucket-Rechte dieses Users. Endpoint: /s3"
+msgstr "Die Schlüssel verwenden die vorhandenen Bucket-Rechte dieses Users. Endpoint: /s3"
+
+msgid "Die Sitzung ist abgelaufen. Bitte erneut anmelden."
+msgstr "Die Sitzung ist abgelaufen. Bitte erneut anmelden."
+
+msgid "Die Zielnode verweigert den Zugriff. Adminrechte und erlaubte Quellnetze prüfen."
+msgstr "Die Zielnode verweigert den Zugriff. Adminrechte und erlaubte Quellnetze prüfen."
+
+msgid "Die alte Node ist dauerhaft gestoppt oder vollständig vom Client- und Peer-Netz getrennt."
+msgstr "Die alte Node ist dauerhaft gestoppt oder vollständig vom Client- und Peer-Netz getrennt."
+
+msgid "Die echte IPv4-/IPv6-Adresse der Verbindung zählt. Forwarded-Header werden nicht vertraut."
+msgstr "Die echte IPv4-/IPv6-Adresse der Verbindung zählt. Forwarded-Header werden nicht vertraut."
+
+msgid "Die eigene Rolle kann nicht geändert werden"
+msgstr "Die eigene Rolle kann nicht geändert werden"
+
+msgid "Die lokale Konfiguration wurde geändert. Bitte den Beitritt erneut starten."
+msgstr "Die lokale Konfiguration wurde geändert. Bitte den Beitritt erneut starten."
+
+msgid "Die volle vorhandene Device-Größe wird genutzt. Die Größe ist nicht einstellbar; ein bestehendes STQR-Format kann nach Vergrößerung über Rescan erweitert werden."
+msgstr "Die volle vorhandene Device-Größe wird genutzt. Die Größe ist nicht einstellbar; ein bestehendes STQR-Format kann nach Vergrößerung über Rescan erweitert werden."
+
+msgid "Die vorbereiteten Volumes mit einem bestehenden Cluster verbinden."
+msgstr "Die vorbereiteten Volumes mit einem bestehenden Cluster verbinden."
+
+msgid "Diese Datei benötigt den schreibgeschützten Basis-Bucket; bitte über den Overlay-Client öffnen."
+msgstr "Diese Datei benötigt den schreibgeschützten Basis-Bucket; bitte über den Overlay-Client öffnen."
+
+msgid "Diese Einstellung gilt für den gesamten Cluster. Jede Node verwendet höchstens die Hälfte ihres Arbeitsspeichers."
+msgstr "Diese Einstellung gilt für den gesamten Cluster. Jede Node verwendet höchstens die Hälfte ihres Arbeitsspeichers."
+
+msgid "Diese Node einem Cluster hinzufügen"
+msgstr "Diese Node einem Cluster hinzufügen"
+
+msgid "Diese Node ist kein aktives Clustermitglied."
+msgstr "Diese Node ist kein aktives Clustermitglied."
+
+msgid "Diese Node und ihre leeren Datenvolumes werden aufgenommen. Benutzer, Placement Groups und Zugriffsregeln übernimmt sie vom Zielcluster."
+msgstr "Diese Node und ihre leeren Datenvolumes werden aufgenommen. Benutzer, Placement Groups und Zugriffsregeln übernimmt sie vom Zielcluster."
+
+msgid "Diese Node-ID ist im Zielcluster bereits bekannt."
+msgstr "Diese Node-ID ist im Zielcluster bereits bekannt."
+
+msgid "Dieser Bucket ist ein Overlay und benötigt seinen Basis-Bucket. Bitte über den Overlay-Client öffnen."
+msgstr "Dieser Bucket ist ein Overlay und benötigt seinen Basis-Bucket. Bitte über den Overlay-Client öffnen."
+
+msgid "Dieser Bucket kann nicht verschlüsselt werden."
+msgstr "Dieser Bucket kann nicht verschlüsselt werden."
+
+msgid "Dieser verschlüsselte Bucket hat noch keine Freigabe."
+msgstr "Dieser verschlüsselte Bucket hat noch keine Freigabe."
+
+msgid "Dieses Benutzerkonto kann sich anschließend nicht mehr anmelden."
+msgstr "Dieses Benutzerkonto kann sich anschließend nicht mehr anmelden."
+
+msgid "Direkt auf deiner Node."
+msgstr "Direkt auf deiner Node."
+
+msgid "ETag"
+msgstr "ETag"
+
+msgid "EVERYWHERE · Multinode-Replikation folgt"
+msgstr "EVERYWHERE · Multinode-Replikation folgt"
+
+msgid "Eigenes Passwort jetzt ändern →"
+msgstr "Eigenes Passwort jetzt ändern →"
+
+msgid "Ein CIDR pro Zeile. Leer erlaubt alle Adressen. Änderungen gelten sofort, auch für diese Verbindung."
+msgstr "Ein CIDR pro Zeile. Leer erlaubt alle Adressen. Änderungen gelten sofort, auch für diese Verbindung."
+
+msgid "Ein Datenvolume enthält noch Daten oder gespeicherte Operationen."
+msgstr "Ein Datenvolume enthält noch Daten oder gespeicherte Operationen."
+
+msgid "Ein Datenvolume enthält noch Platzierungsdaten."
+msgstr "Ein Datenvolume enthält noch Platzierungsdaten."
+
+msgid "Ein Platz für deine Objekte."
+msgstr "Ein Platz für deine Objekte."
+
+msgid "Ein Storage-Volume kann hier nur vergrößert werden."
+msgstr "Ein Storage-Volume kann hier nur vergrößert werden."
+
+msgid "Ein klarer Blick"
+msgstr "Ein klarer Blick"
+
+msgid "Ein neues Benutzerkonto mit Zugriff auf freigegebene Buckets."
+msgstr "Ein neues Benutzerkonto mit Zugriff auf freigegebene Buckets."
+
+msgid "Ein neues Volume für"
+msgstr "Ein neues Volume für"
+
+msgid "Ein unformatiertes Device wird beim Hinzufügen formatiert. Wähle das Ziel bewusst aus."
+msgstr "Ein unformatiertes Device wird beim Hinzufügen formatiert. Wähle das Ziel bewusst aus."
+
+msgid "Ein verständlicher Name für diese Node."
+msgstr "Ein verständlicher Name für diese Node."
+
+msgid "Eine Bucket-Verschlüsselung läuft bereits."
+msgstr "Eine Bucket-Verschlüsselung läuft bereits."
+
+msgid "Eine Cluster-Adresse kann nicht aufgelöst werden."
+msgstr "Eine Cluster-Adresse kann nicht aufgelöst werden."
+
+msgid "Eine Clusteränderung ist noch ausstehend."
+msgstr "Eine Clusteränderung ist noch ausstehend."
+
+msgid "Eine Konfiguration für alle zugeordneten Buckets."
+msgstr "Eine Konfiguration für alle zugeordneten Buckets."
+
+msgid "Eine Node. Dein gesamter Speicher."
+msgstr "Eine Node. Dein gesamter Speicher."
+
+msgid "Eine PG-Umstellung läuft bereits. Bitte später fortsetzen."
+msgstr "Eine PG-Umstellung läuft bereits. Bitte später fortsetzen."
+
+msgid "Eine Schlüsselabfrage ist bereits geöffnet."
+msgstr "Eine Schlüsselabfrage ist bereits geöffnet."
+
+msgid "Eine andere Passwortänderung läuft bereits."
+msgstr "Eine andere Passwortänderung läuft bereits."
+
+msgid "Eine ausgewählte PG fehlt. Das Volume bleibt für Placement gesperrt."
+msgstr "Eine ausgewählte PG fehlt. Das Volume bleibt für Placement gesperrt."
+
+msgid "Eine bestehende Freigabe erlaubt Anhängen ohne Lesen. Bitte ihre Rechte vor der Verschlüsselung anpassen."
+msgstr "Eine bestehende Freigabe erlaubt Anhängen ohne Lesen. Bitte ihre Rechte vor der Verschlüsselung anpassen."
+
+msgid "Eine Änderung gilt für alle zugeordneten Buckets. Nicht erreichbare Bereiche warten auf ihre Wiederkehr."
+msgstr "Eine Änderung gilt für alle zugeordneten Buckets. Nicht erreichbare Bereiche warten auf ihre Wiederkehr."
+
+msgid "Einige Einstellungen sind gespeichert und werden nach einem Neustart aktiv."
+msgstr "Einige Einstellungen sind gespeichert und werden nach einem Neustart aktiv."
+
+msgid "Einstellung gespeichert."
+msgstr "Einstellung gespeichert."
+
+msgid "Einstellungen"
+msgstr "Einstellungen"
+
+msgid "Einstellungen einzeln speichern. Das Arbeitsspeicherlimit gilt für alle Nodes."
+msgstr "Einstellungen einzeln speichern. Das Arbeitsspeicherlimit gilt für alle Nodes."
+
+msgid "Einstellungen · {0}"
+msgstr "Einstellungen · {0}"
+
+msgid "Eintrag ohne Listenschlüssel."
+msgstr "Eintrag ohne Listenschlüssel."
+
+msgid "Einträge werden geladen …"
+msgstr "Einträge werden geladen …"
+
+msgid "Entfernen"
+msgstr "Entfernen"
+
+msgid "Entfernen wurde vor dem Draining-Commit unterbrochen; Volume bleibt eingebunden"
+msgstr "Entfernen wurde vor dem Draining-Commit unterbrochen; Volume bleibt eingebunden"
+
+msgid "Entschlüsselung freigeben"
+msgstr "Entschlüsselung freigeben"
+
+msgid "Erhält Lesen & Schreiben (inklusive Anhängen und Löschen)."
+msgstr "Erhält Lesen & Schreiben (inklusive Anhängen und Löschen)."
+
+msgid "Erlaubte Subnetze"
+msgstr "Erlaubte Subnetze"
+
+msgid "Erneut versuchen"
+msgstr "Erneut versuchen"
+
+msgid "Ersatz mit geretteten Datenträgern vorbereiten"
+msgstr "Ersatz mit geretteten Datenträgern vorbereiten"
+
+msgid "Ersatz vorbereitet. Die geretteten Volumes können jetzt eingebunden werden."
+msgstr "Ersatz vorbereitet. Die geretteten Volumes können jetzt eingebunden werden."
+
+msgid "Ersetzen vorbereiten"
+msgstr "Ersetzen vorbereiten"
+
+msgid "Erste verschlüsselte Freigabe"
+msgstr "Erste verschlüsselte Freigabe"
+
+msgid "Erstellt einen neuen Bucket mit denselben Speichereinstellungen. Benutzerfreigaben werden separat vergeben."
+msgstr "Erstellt einen neuen Bucket mit denselben Speichereinstellungen. Benutzerfreigaben werden separat vergeben."
+
+msgid "Failure Domain"
+msgstr "Ausfallbereich"
+
+msgid "Fehler"
+msgstr "Fehler"
+
+msgid "Fehler {0}"
+msgstr "Fehler {0}"
+
+msgid "Fenster geschlossen."
+msgstr "Fenster geschlossen."
+
+msgid "Format"
+msgstr "Format"
+
+msgid "Format (optional)"
+msgstr "Format (optional)"
+
+msgid "Format-Plugin ist nicht installiert."
+msgstr "Format-Plugin ist nicht installiert."
+
+msgid "Format-Plugins konnten nicht geladen werden."
+msgstr "Format-Plugins konnten nicht geladen werden."
+
+msgid "Format-Plugins sind nicht verfügbar."
+msgstr "Format-Plugins sind nicht verfügbar."
+
+msgid "Formatbindung oder Initialisierung fehlt noch:"
+msgstr "Formatbindung oder Initialisierung fehlt noch:"
+
+msgid "Formatliste nicht verfügbar. Ein Bucket ohne Format kann trotzdem angelegt werden: {0}"
+msgstr "Formatliste nicht verfügbar. Ein Bucket ohne Format kann trotzdem angelegt werden: {0}"
+
+msgid "Frei (ungeklärt)"
+msgstr "Frei (ungeklärt)"
+
+msgid "Freier RAM: {0}{1}. K/M/G/T/P = 1024er-Schritte."
+msgstr "Freier RAM: {0}{1}. K/M/G/T/P = 1024er-Schritte."
+
+msgid "Freier Speicher wird ermittelt …"
+msgstr "Freier Speicher wird ermittelt …"
+
+msgid "Freigabe beim Wiederanlauf rekonstruiert"
+msgstr "Freigabe beim Wiederanlauf rekonstruiert"
+
+msgid "Freigabe erneut versuchen"
+msgstr "Freigabe erneut versuchen"
+
+msgid "Freigaben"
+msgstr "Freigaben"
+
+msgid "Freigeben"
+msgstr "Freigeben"
+
+msgid "Für Neustart herunterfahren"
+msgstr "Für Neustart herunterfahren"
+
+msgid "Für Updates oder einen Neustart. Persistente Daten bleiben auf dieser Node und werden nicht migriert. Lokale RAM-Inhalte gehen beim Beenden verloren. Zugriffe, die diese Node benötigen, warten auf ihre Rückkehr. Starte den Dienst anschließend wieder."
+msgstr "Für Updates oder einen Neustart. Persistente Daten bleiben auf dieser Node und werden nicht migriert. Lokale RAM-Inhalte gehen beim Beenden verloren. Zugriffe, die diese Node benötigen, warten auf ihre Rückkehr. Starte den Dienst anschließend wieder."
+
+msgid "Für das Dashboard ist ein Administratorkonto erforderlich."
+msgstr "Für das Dashboard ist ein Administratorkonto erforderlich."
+
+msgid "Für die Initialisierung eines verschlüsselten Formats zuerst einen Benutzer freigeben."
+msgstr "Für die Initialisierung eines verschlüsselten Formats zuerst einen Benutzer freigeben."
+
+msgid "Für die spätere Cache-Implementierung reserviert. Neustart erforderlich."
+msgstr "Für die spätere Cache-Implementierung reserviert. Neustart erforderlich."
+
+msgid "Für die übernommenen Datenbereiche reserviert"
+msgstr "Für die übernommenen Datenbereiche reserviert"
+
+msgid "Für diesen Benutzer fehlt ein öffentlicher Schlüssel."
+msgstr "Für diesen Benutzer fehlt ein öffentlicher Schlüssel."
+
+msgid "Für jede Freigabe wird ein aktiver Benutzer mit öffentlichem Schlüssel benötigt."
+msgstr "Für jede Freigabe wird ein aktiver Benutzer mit öffentlichem Schlüssel benötigt."
+
+msgid "Für jede Kopie muss eine eigene geeignete Node verfügbar sein."
+msgstr "Für jede Kopie muss eine eigene geeignete Node verfügbar sein."
+
+msgid "Für neue Daten nutzbar"
+msgstr "Für neue Daten nutzbar"
+
+msgid "Für verschlüsselte Buckets wird das bisherige Passwort benötigt."
+msgstr "Für verschlüsselte Buckets wird das bisherige Passwort benötigt."
+
+msgid "GEMEINSAMER SPEICHER"
+msgstr "GEMEINSAMER SPEICHER"
+
+msgid "GERETTET"
+msgstr "GERETTET"
+
+msgid "Garantierter Platz"
+msgstr "Garantierter Platz"
+
+msgid "Garantierter Platz darf die maximale Größe nicht überschreiten."
+msgstr "Garantierter Platz darf die maximale Größe nicht überschreiten."
+
+msgid "Gelöschter User"
+msgstr "Gelöschter User"
+
+msgid "Gemeinsam genutzte Buckets bleiben erhalten. Die Daten der ausgewählten Buckets werden unwiderruflich gelöscht."
+msgstr "Gemeinsam genutzte Buckets bleiben erhalten. Die Daten der ausgewählten Buckets werden unwiderruflich gelöscht."
+
+msgid "Gemeinsame Storage-Einstellungen."
+msgstr "Gemeinsame Storage-Einstellungen."
+
+msgid "Generation"
+msgstr "Generation"
+
+msgid "Geplant aus dem Cluster entfernen"
+msgstr "Geplant aus dem Cluster entfernen"
+
+msgid "Gerettete Datenbereiche wurden übernommen."
+msgstr "Gerettete Datenbereiche wurden übernommen."
+
+msgid "Gerettete Volumes"
+msgstr "Gerettete Volumes"
+
+msgid "Geräte werden gesucht …"
+msgstr "Geräte werden gesucht …"
+
+msgid "Geräte-ID"
+msgstr "Geräte-ID"
+
+msgid "Gesamtzahl derzeit unbekannt"
+msgstr "Gesamtzahl derzeit unbekannt"
+
+msgid "Gesamtzahl unbekannt"
+msgstr "Gesamtzahl unbekannt"
+
+msgid "Gesperrt"
+msgstr "Gesperrt"
+
+msgid "Geändert"
+msgstr "Geändert"
+
+msgid "Gleichnamigen Bucket anlegen"
+msgstr "Gleichnamigen Bucket anlegen"
+
+msgid "Globale Benutzer-Übersicht"
+msgstr "Globale Benutzer-Übersicht"
+
+msgid "Globale Bucket-Übersicht"
+msgstr "Globale Bucket-Übersicht"
+
+msgid "Grenzen konnten nicht geladen werden. Bitte erneut prüfen."
+msgstr "Grenzen konnten nicht geladen werden. Bitte erneut prüfen."
+
+msgid "Größe"
+msgstr "Größe"
+
+msgid "Größe (Bytes, K/M/G/T)"
+msgstr "Größe (Bytes, K/M/G/T)"
+
+msgid "Größe als Bytes oder mit K/M/G/T eingeben."
+msgstr "Größe als Bytes oder mit K/M/G/T eingeben."
+
+msgid "Größe kann nicht exakt dargestellt werden."
+msgstr "Größe kann nicht exakt dargestellt werden."
+
+msgid "Größe muss ein positives Vielfaches von 512 Bytes sein."
+msgstr "Größe muss ein positives Vielfaches von 512 Bytes sein."
+
+msgid "Größe ändern"
+msgstr "Größe ändern"
+
+msgid "HDD darf bei Bedarf auf SSD liegen. SSD bleibt auf SSD."
+msgstr "HDD darf bei Bedarf auf SSD liegen. SSD bleibt auf SSD."
+
+msgid "HTTP und WebSocket auf derselben Adresse. Neustart erforderlich."
+msgstr "HTTP und WebSocket auf derselben Adresse. Neustart erforderlich."
+
+msgid "HTTP · INTRANET"
+msgstr "HTTP · INTRANET"
+
+msgid "HTTP-Bind-Adresse"
+msgstr "HTTP-Bind-Adresse"
+
+msgid "Hauptnavigation"
+msgstr "Hauptnavigation"
+
+msgid "Herunterfahren"
+msgstr "Herunterfahren"
+
+msgid "Historische Lower-Segmente benötigen einen Overlay-Client."
+msgstr "Historische Lower-Segmente benötigen einen Overlay-Client."
+
+msgid "Host"
+msgstr "Host"
+
+msgid "I/O-Fehler"
+msgstr "I/O-Fehler"
+
+msgid "I/O-Fehler im Cluster"
+msgstr "I/O-Fehler im Cluster"
+
+msgid "I/O-Fehler im Cluster: —"
+msgstr "I/O-Fehler im Cluster: —"
+
+msgid "Ich akzeptiere den Verlust der nicht wiederherstellbaren Daten."
+msgstr "Ich akzeptiere den Verlust der nicht wiederherstellbaren Daten."
+
+msgid "Identität & Bootstrap"
+msgstr "Identität & Bootstrap"
+
+msgid "Identitäten und Zugangsdaten bleiben geschützt."
+msgstr "Identitäten und Zugangsdaten bleiben geschützt."
+
+msgid "In PG-Volume-Listen aufnehmen"
+msgstr "In PG-Volume-Listen aufnehmen"
+
+msgid "In dieser Sitzung: {0} Objekt kopiert und verifiziert."
+msgstr "In dieser Sitzung: {0} Objekt kopiert und verifiziert."
+
+msgid "In dieser Sitzung: {0} Objekte kopiert und verifiziert."
+msgstr "In dieser Sitzung: {0} Objekte kopiert und verifiziert."
+
+msgid "Initialisierung erneut versuchen"
+msgstr "Initialisierung erneut versuchen"
+
+msgid "Initialisierung unvollständig"
+msgstr "Initialisierung unvollständig"
+
+msgid "Invalid maxPendingBytes"
+msgstr "Invalid maxPendingBytes"
+
+msgid "Jede Kopie benötigt eine eigene geeignete Node. Bei Änderungen bleibt die bisherige Garantie bis zum Abschluss der Umstellung aktiv."
+msgstr "Jede Kopie benötigt eine eigene geeignete Node. Bei Änderungen bleibt die bisherige Garantie bis zum Abschluss der Umstellung aktiv."
+
+msgid "Jede Node"
+msgstr "Jede Node"
+
+msgid "Join cluster"
+msgstr "Cluster beitreten"
+
+msgid "Join cluster →"
+msgstr "Cluster beitreten →"
+
+msgid "K/M/G/T/P oder eine Bytezahl."
+msgstr "K/M/G/T/P oder eine Bytezahl."
+
+msgid "KOOPERATIVES AUSHÄNGEN"
+msgstr "KOOPERATIVES AUSHÄNGEN"
+
+msgid "Kapazität"
+msgstr "Kapazität"
+
+msgid "Kapazität & System-Volume"
+msgstr "Kapazität & System-Volume"
+
+msgid "Kapazität für RAM-Volumes"
+msgstr "Kapazität für RAM-Volumes"
+
+msgid "Kapazität wird noch ermittelt."
+msgstr "Kapazität wird noch ermittelt."
+
+msgid "Kein Benutzer mit einem verpackten Bucket-Schlüssel vorhanden."
+msgstr "Kein Benutzer mit einem verpackten Bucket-Schlüssel vorhanden."
+
+msgid "Kein Schlüssel verfügbar"
+msgstr "Kein Schlüssel verfügbar"
+
+msgid "Kein Zugriff"
+msgstr "Kein Zugriff"
+
+msgid "Kein ausreichender freier RAM bzw. kein RAM-Budget verfügbar."
+msgstr "Kein ausreichender freier RAM bzw. kein RAM-Budget verfügbar."
+
+msgid "Kein entschlüsselbarer Bucket-Schlüssel vorhanden. Bitte die ursprüngliche Freigabe wiederherstellen."
+msgstr "Kein entschlüsselbarer Bucket-Schlüssel vorhanden. Bitte die ursprüngliche Freigabe wiederherstellen."
+
+msgid "Kein gespeicherter Migrationszustand gefunden."
+msgstr "Kein gespeicherter Migrationszustand gefunden."
+
+msgid "Keine Kapazität verfügbar"
+msgstr "Keine Kapazität verfügbar"
+
+msgid "Keine S3-Schlüssel vorhanden."
+msgstr "Keine S3-Schlüssel vorhanden."
+
+msgid "Keine Verbindung zur Node"
+msgstr "Keine Verbindung zur Node"
+
+msgid "Keine neuen Platzierungen auf diesem Volume."
+msgstr "Keine neuen Platzierungen auf diesem Volume."
+
+msgid "Keine passenden Benutzer."
+msgstr "Keine passenden Benutzer."
+
+msgid "Keine passenden Buckets."
+msgstr "Keine passenden Buckets."
+
+msgid "Keine passenden Einträge."
+msgstr "Keine passenden Einträge."
+
+msgid "Keine passenden Volumes gefunden."
+msgstr "Keine passenden Volumes gefunden."
+
+msgid "Keine verfügbaren ungemounteten Devices"
+msgstr "Keine verfügbaren ungemounteten Devices"
+
+msgid "Keine weitere bekannte Node verfügbar."
+msgstr "Keine weitere bekannte Node verfügbar."
+
+msgid "Keine zusätzliche Freigabe"
+msgstr "Keine zusätzliche Freigabe"
+
+msgid "Keine zusätzliche Vorgabe"
+msgstr "Keine zusätzliche Vorgabe"
+
+msgid "Keine · Single-node"
+msgstr "Keine · Single-node"
+
+msgid "Klartext-Bucket vertraulich löschen"
+msgstr "Klartext-Bucket vertraulich löschen"
+
+msgid "Klasse"
+msgstr "Klasse"
+
+msgid "Kontingent"
+msgstr "Kontingent"
+
+msgid "Kontingent für {0}"
+msgstr "Kontingent für {0}"
+
+msgid "Kontingent ist zu groß."
+msgstr "Kontingent ist zu groß."
+
+msgid "Kontingent muss zwischen {0} und {1} liegen."
+msgstr "Kontingent muss zwischen {0} und {1} liegen."
+
+msgid "Kooperativ aushängen und entfernen"
+msgstr "Kooperativ aushängen und entfernen"
+
+msgid "Kooperatives Aushängen wird fortgesetzt"
+msgstr "Kooperatives Aushängen wird fortgesetzt"
+
+msgid "Kooperatives Aushängen wurde gestartet."
+msgstr "Kooperatives Aushängen wurde gestartet."
+
+msgid "Kopie(n)"
+msgstr "Kopie(n)"
+
+msgid "Kopien"
+msgstr "Kopien"
+
+msgid "Kopieren"
+msgstr "Kopieren"
+
+msgid "Kopieren erneut versuchen"
+msgstr "Kopieren erneut versuchen"
+
+msgid "Kopieren nicht möglich. Bitte die ID markieren und manuell kopieren."
+msgstr "Kopieren nicht möglich. Bitte die ID markieren und manuell kopieren."
+
+msgid "LOCAL STORAGE"
+msgstr "LOKALER SPEICHER"
+
+msgid "Leeren & herunterfahren"
+msgstr "Leeren & herunterfahren"
+
+msgid "Lesedurchsatz"
+msgstr "Lesedurchsatz"
+
+msgid "Lesen"
+msgstr "Lesen"
+
+msgid "Lesen & Anhängen"
+msgstr "Lesen & Anhängen"
+
+msgid "Lesen & Schreiben"
+msgstr "Lesen & Schreiben"
+
+msgid "Lesen / Schreiben"
+msgstr "Lesen / Schreiben"
+
+msgid "Lesen und Schreiben · seit Node-Start"
+msgstr "Lesen und Schreiben · seit Node-Start"
+
+msgid "Letzte 64 KiB lesen"
+msgstr "Letzte 64 KiB lesen"
+
+msgid "Letztes abgeschlossenes Messintervall pro Sekunde · ø mit einer Woche Halbwertszeit"
+msgstr "Letztes abgeschlossenes Messintervall pro Sekunde · ø mit einer Woche Halbwertszeit"
+
+msgid "Liste"
+msgstr "Liste"
+
+msgid "Live · alle 3 Sekunden"
+msgstr "Live · alle 3 Sekunden"
+
+msgid "Logisch"
+msgstr "Logisch"
+
+msgid "Logische Belegung benötigt getrennte Range-Statistiken"
+msgstr "Logische Belegung benötigt getrennte Range-Statistiken"
+
+msgid "Logische Belegung ungepinnter Kopien noch nicht verfügbar"
+msgstr "Logische Belegung ungepinnter Kopien noch nicht verfügbar"
+
+msgid "Logische Bytes"
+msgstr "Logische Bytes"
+
+msgid "Logische Nutzdaten · Summe aller Buckets"
+msgstr "Logische Nutzdaten · Summe aller Buckets"
+
+msgid "Logische Nutzdaten · alle meldenden Nodes"
+msgstr "Logische Nutzdaten · alle meldenden Nodes"
+
+msgid "Logs · {0}"
+msgstr "Logs · {0}"
+
+msgid "Lokale Administration"
+msgstr "Lokale Administration"
+
+msgid "Lower-Segmente benötigen einen Overlay-Client."
+msgstr "Lower-Segmente benötigen einen Overlay-Client."
+
+msgid "Löschen"
+msgstr "Löschen"
+
+msgid "Löschung ausstehend"
+msgstr "Löschung ausstehend"
+
+msgid "Löschung fehlgeschlagen"
+msgstr "Löschung fehlgeschlagen"
+
+msgid "Maximal {0} verfügbar."
+msgstr "Maximal {0} verfügbar."
+
+msgid "Maximale Größe"
+msgstr "Maximale Größe"
+
+msgid "Maximaler Anteil des Arbeitsspeichers pro Node (%)"
+msgstr "Maximaler Anteil des Arbeitsspeichers pro Node (%)"
+
+msgid "Maximaler Arbeitsspeicher"
+msgstr "Maximaler Arbeitsspeicher"
+
+msgid "Maximum"
+msgstr "Maximum"
+
+msgid "Maximum verwenden"
+msgstr "Maximum verwenden"
+
+msgid "Melde dich mit deinem Administratorkonto an."
+msgstr "Melde dich mit deinem Administratorkonto an."
+
+msgid "Message body must be bytes"
+msgstr "Message body must be bytes"
+
+msgid "Metadaten"
+msgstr "Metadaten"
+
+msgid "Migration abgeschlossen"
+msgstr "Migration abgeschlossen"
+
+msgid "Migration unterbrochen."
+msgstr "Migration unterbrochen."
+
+msgid "Migration wird vorbereitet …"
+msgstr "Migration wird vorbereitet …"
+
+msgid "Mindestens eine Node muss im Cluster verbleiben."
+msgstr "Mindestens eine Node muss im Cluster verbleiben."
+
+msgid "Mindestens eine weitere Node muss im Cluster verbleiben."
+msgstr "Mindestens eine weitere Node muss im Cluster verbleiben."
+
+msgid "Minimum der PG: {0}. Zusätzliche Kopien benötigen geeignete Nodes und freien Platz."
+msgstr "Minimum der PG: {0}. Zusätzliche Kopien benötigen geeignete Nodes und freien Platz."
+
+msgid "NODE CONFIGURATION"
+msgstr "NODE-KONFIGURATION"
+
+msgid "NODE VERWALTEN"
+msgstr "NODE VERWALTEN"
+
+msgid "Nach einer externen Vergrößerung, z. B. mit LVM, wird zusätzlicher Platz crashsicher ins Layout übernommen."
+msgstr "Nach einer externen Vergrößerung, z. B. mit LVM, wird zusätzlicher Platz crashsicher ins Layout übernommen."
+
+msgid "Name"
+msgstr "Name"
+
+msgid "Name / Pfad"
+msgstr "Name / Pfad"
+
+msgid "Name kopieren"
+msgstr "Name kopieren"
+
+msgid "Name oder ID suchen …"
+msgstr "Name oder ID suchen …"
+
+msgid "Name oder ID …"
+msgstr "Name oder ID …"
+
+msgid "Name und veröffentlichte Adresse gelten sofort. Bind-Adresse und Verzeichnisse werden beim nächsten Start aktiv."
+msgstr "Name und veröffentlichte Adresse gelten sofort. Bind-Adresse und Verzeichnisse werden beim nächsten Start aktiv."
+
+msgid "Netzwerkzugriff"
+msgstr "Netzwerkzugriff"
+
+msgid "Neu suchen ↻"
+msgstr "Neu suchen ↻"
+
+msgid "Neuanlage vor Veröffentlichung unterbrochen. Eine vorhandene Datei bleibt unverändert und kann ausdrücklich erneut hinzugefügt werden."
+msgstr "Neuanlage vor Veröffentlichung unterbrochen. Eine vorhandene Datei bleibt unverändert und kann ausdrücklich erneut hinzugefügt werden."
+
+msgid "Neue Datei anlegen"
+msgstr "Neue Datei anlegen"
+
+msgid "Neue Dateivolumes liegen direkt in diesem Ordner. Neustart erforderlich."
+msgstr "Neue Dateivolumes liegen direkt in diesem Ordner. Neustart erforderlich."
+
+msgid "Neue Gesamtgröße"
+msgstr "Neue Gesamtgröße"
+
+msgid "Neue Größe"
+msgstr "Neue Größe"
+
+msgid "Neue Logdatei"
+msgstr "Neue Logdatei"
+
+msgid "Neue Volume-Größe"
+msgstr "Neue Volume-Größe"
+
+msgid "Neuer Name"
+msgstr "Neuer Name"
+
+msgid "Neues Passwort"
+msgstr "Neues Passwort"
+
+msgid "Neues Passwort für „{0}“."
+msgstr "Neues Passwort für „{0}“."
+
+msgid "Nicht unterstützte Plugin-API."
+msgstr "Nicht unterstützte Plugin-API."
+
+msgid "Nichtkanonisches Varint"
+msgstr "Nichtkanonisches Varint"
+
+msgid "Noch kein Snapshot"
+msgstr "Noch kein Snapshot"
+
+msgid "Noch keine Benutzer freigegeben."
+msgstr "Noch keine Benutzer freigegeben."
+
+msgid "Noch keine Statistiken"
+msgstr "Noch keine Statistiken"
+
+msgid "Noch keine geretteten Datenträger vorgemerkt."
+msgstr "Noch keine geretteten Datenträger vorgemerkt."
+
+msgid "Noch nicht festlegen"
+msgstr "Noch nicht festlegen"
+
+msgid "Node"
+msgstr "Node"
+
+msgid "Node dauerhaft ausschließen"
+msgstr "Node dauerhaft ausschließen"
+
+msgid "Node entfernen"
+msgstr "Node entfernen"
+
+msgid "Node ersetzen"
+msgstr "Node ersetzen"
+
+msgid "Node für Neustart herunterfahren"
+msgstr "Node für Neustart herunterfahren"
+
+msgid "Node hinzufügen"
+msgstr "Node hinzufügen"
+
+msgid "Node leeren"
+msgstr "Node leeren"
+
+msgid "Node wird kooperativ geleert."
+msgstr "Node wird kooperativ geleert."
+
+msgid "Node wurde aus dem Cluster ausgeschlossen."
+msgstr "Node wurde aus dem Cluster ausgeschlossen."
+
+msgid "Node-ID"
+msgstr "Node-ID"
+
+msgid "Nodes"
+msgstr "Nodes"
+
+msgid "Nodes & Volumes"
+msgstr "Nodes & Volumes"
+
+msgid "Nodes und ihre Volumes"
+msgstr "Nodes und ihre Volumes"
+
+msgid "Nur Anhängen"
+msgstr "Nur Anhängen"
+
+msgid "Nur Chiffretext"
+msgstr "Nur Chiffretext"
+
+msgid "Nur Chiffretext (Backup)"
+msgstr "Nur Chiffretext (Backup)"
+
+msgid "Nur Nicht-Admins aus der ACL dieses Buckets ohne anderen gültigen Bucket werden gelöscht. Administratoren bleiben erhalten."
+msgstr "Nur Nicht-Admins aus der ACL dieses Buckets ohne anderen gültigen Bucket werden gelöscht. Administratoren bleiben erhalten."
+
+msgid "Nur bei Neuanlage; vorhandene Admin-Volumes wachsen nach Bedarf."
+msgstr "Nur bei Neuanlage; vorhandene Admin-Volumes wachsen nach Bedarf."
+
+msgid "Nur ungemountete, nicht beanspruchte Devices und LVM-Volumes werden angeboten."
+msgstr "Nur ungemountete, nicht beanspruchte Devices und LVM-Volumes werden angeboten."
+
+msgid "Nutzbar"
+msgstr "Nutzbar"
+
+msgid "Nutzbar für neue Daten"
+msgstr "Nutzbar für neue Daten"
+
+msgid "Nutzbarkeit noch unbekannt"
+msgstr "Nutzbarkeit noch unbekannt"
+
+msgid "Nutzbarkeit wird ermittelt"
+msgstr "Nutzbarkeit wird ermittelt"
+
+msgid "Objekt wurde inzwischen geändert. Bitte erneut öffnen."
+msgstr "Objekt wurde inzwischen geändert. Bitte erneut öffnen."
+
+msgid "Objekt-ACL"
+msgstr "Objekt-ACL"
+
+msgid "Objekte bleiben lesbar. Schreibzugriffe werden gesperrt."
+msgstr "Objekte bleiben lesbar. Schreibzugriffe werden gesperrt."
+
+msgid "Objekte clientseitig verschlüsseln"
+msgstr "Objekte clientseitig verschlüsseln"
+
+msgid "Objekte und Retry-Daten auf geeignete lokale Volumes übertragen."
+msgstr "Objekte und Retry-Daten auf geeignete lokale Volumes übertragen."
+
+msgid "Objektschlüssel"
+msgstr "Objektschlüssel"
+
+msgid "Objektschlüssel suchen …"
+msgstr "Objektschlüssel suchen …"
+
+msgid "Ohne Auswahl wird das Format beim ersten Client-Zugriff festgelegt."
+msgstr "Ohne Auswahl wird das Format beim ersten Client-Zugriff festgelegt."
+
+msgid "Ohne sicheren Zielplatz wartet der Drain. Die ursprüngliche Datei bzw. das Blockdevice wird nicht gelöscht."
+msgstr "Ohne sicheren Zielplatz wartet der Drain. Die ursprüngliche Datei bzw. das Blockdevice wird nicht gelöscht."
+
+msgid "Online"
+msgstr "Online"
+
+msgid "Operations-ID bereits aktiv"
+msgstr "Operations-ID bereits aktiv"
+
+msgid "Optionales http://host:port für zukünftige Peer-Kontakte."
+msgstr "Optionales http://host:port für zukünftige Peer-Kontakte."
+
+msgid "PERSISTENT BY DESIGN"
+msgstr "DAUERHAFT GESPEICHERT"
+
+msgid "PG anlegen"
+msgstr "PG anlegen"
+
+msgid "PG-Listen fortsetzen"
+msgstr "PG-Listen fortsetzen"
+
+msgid "PG-Listen werden geladen …"
+msgstr "PG-Listen werden geladen …"
+
+msgid "PG-Minimum übernehmen"
+msgstr "PG-Minimum übernehmen"
+
+msgid "PG-Umstellung wurde vorgemerkt."
+msgstr "PG-Umstellung wurde vorgemerkt."
+
+msgid "PLACEMENT GROUPS"
+msgstr "PLACEMENT GROUPS"
+
+msgid "Passwort"
+msgstr "Passwort"
+
+msgid "Passwort für „{0}“ wurde geändert."
+msgstr "Passwort für „{0}“ wurde geändert."
+
+msgid "Passwort geändert. Bitte mit dem neuen Passwort anmelden."
+msgstr "Passwort geändert. Bitte mit dem neuen Passwort anmelden."
+
+msgid "Passwort speichern"
+msgstr "Passwort speichern"
+
+msgid "Passwort ändern"
+msgstr "Passwort ändern"
+
+msgid "Payload herunterladen"
+msgstr "Payload herunterladen"
+
+msgid "Peers"
+msgstr "Peers"
+
+msgid "Pfad / Device"
+msgstr "Pfad / Device"
+
+msgid "Physisch"
+msgstr "Physisch"
+
+msgid "Physisch belegt"
+msgstr "Physisch belegt"
+
+msgid "Physische Belegung"
+msgstr "Physische Belegung"
+
+msgid "Physische Belegung noch unbekannt"
+msgstr "Physische Belegung noch unbekannt"
+
+msgid "Physische Bytes"
+msgstr "Physische Bytes"
+
+msgid "Physischer Speicher einschließlich Metadaten und Betriebsreserve."
+msgstr "Physischer Speicher einschließlich Metadaten und Betriebsreserve."
+
+msgid "Physisches Device"
+msgstr "Physisches Device"
+
+msgid "Placement Group"
+msgstr "Placement Group"
+
+msgid "Placement Group für neue Buckets"
+msgstr "Placement Group für neue Buckets"
+
+msgid "Placement Group gespeichert."
+msgstr "Placement Group gespeichert."
+
+msgid "Placement Groups"
+msgstr "Placement Groups"
+
+msgid "Placement Groups durchsuchen"
+msgstr "Placement Groups durchsuchen"
+
+msgid "Placement Groups suchen …"
+msgstr "Placement Groups suchen …"
+
+msgid "Placement-Statistik des Buckets noch nicht verfügbar"
+msgstr "Placement-Statistik des Buckets noch nicht verfügbar"
+
+msgid "Placement-Statistik noch nicht verfügbar"
+msgstr "Placement-Statistik noch nicht verfügbar"
+
+msgid "Platzierung"
+msgstr "Platzierung"
+
+msgid "Plugin-CSS benötigt den Prefix"
+msgstr "Plugin-CSS benötigt den Prefix"
+
+msgid "Plugin-CSS unterstützt nur prefixed Regeln, @media und @supports."
+msgstr "Plugin-CSS unterstützt nur prefixed Regeln, @media und @supports."
+
+msgid "Primäre Placement-Statistik nicht verfügbar"
+msgstr "Primäre Placement-Statistik nicht verfügbar"
+
+msgid "Privat"
+msgstr "Privat"
+
+msgid "Protokoll {0}"
+msgstr "Protokoll {0}"
+
+msgid "Protokollfehler: {0}"
+msgstr "Protokollfehler: {0}"
+
+msgid "Prozessgebunden · flüchtiger Speicher"
+msgstr "Prozessgebunden · flüchtiger Speicher"
+
+msgid "RAM unterstützt derzeit nur eine Kopie mit Platzierung nach Anzahl."
+msgstr "RAM unterstützt derzeit nur eine Kopie mit Platzierung nach Anzahl."
+
+msgid "RAM-Inhalte bleiben nur erhalten, solange eine Replik lebt."
+msgstr "RAM-Inhalte bleiben nur erhalten, solange eine Replik lebt."
+
+msgid "RAM-Inhalte gehen beim Prozessende verloren. Die Größenwahl richtet sich nach verfügbarem RAM und einem gegebenenfalls konfigurierten RAM-Budget."
+msgstr "RAM-Inhalte gehen beim Prozessende verloren. Die Größenwahl richtet sich nach verfügbarem RAM und einem gegebenenfalls konfigurierten RAM-Budget."
+
+msgid "RAM-Volume"
+msgstr "RAM-Volume"
+
+msgid "READY TO GROW"
+msgstr "ERWEITERBAR"
+
+msgid "Rack"
+msgstr "Rack"
+
+msgid "Read-Cache"
+msgstr "Read-Cache"
+
+msgid "Read-Cache-Budget"
+msgstr "Read-Cache-Budget"
+
+msgid "Read-Caches sind noch nicht aktiv. Bestehende Einstellungen bleiben erhalten."
+msgstr "Read-Caches sind noch nicht aktiv. Bestehende Einstellungen bleiben erhalten."
+
+msgid "Rebuild"
+msgstr "Rebuild"
+
+msgid "Rebuild läuft"
+msgstr "Rebuild läuft"
+
+msgid "Relative Pfade beziehen sich auf den Config-Ordner. Neustart erforderlich."
+msgstr "Relative Pfade beziehen sich auf den Config-Ordner. Neustart erforderlich."
+
+msgid "Rescan beim Wiederanlauf abgeschlossen"
+msgstr "Rescan beim Wiederanlauf abgeschlossen"
+
+msgid "Reserve"
+msgstr "Reserve"
+
+msgid "Rolle"
+msgstr "Rolle"
+
+msgid "Rolle für {0}"
+msgstr "Rolle für {0}"
+
+msgid "Rolle für „{0}“ geändert."
+msgstr "Rolle für „{0}“ geändert."
+
+msgid "S3-Schlüssel"
+msgstr "S3-Schlüssel"
+
+msgid "S3-Zugangsschlüssel"
+msgstr "S3-Zugangsschlüssel"
+
+msgid "STORAGE OVERVIEW"
+msgstr "SPEICHERÜBERSICHT"
+
+msgid "STORAGE VOLUME"
+msgstr "SPEICHERVOLUME"
+
+msgid "STORAGE, UNDER YOUR CONTROL"
+msgstr "DEIN SPEICHER, DEINE KONTROLLE"
+
+msgid "STQR"
+msgstr "STQR"
+
+msgid "STQR STORAGE"
+msgstr "STQR STORAGE"
+
+msgid "STQR STORAGE ENGINE"
+msgstr "STQR STORAGE ENGINE"
+
+msgid "STQR Startseite"
+msgstr "STQR Startseite"
+
+msgid "STQR · Storage console"
+msgstr "STQR · Speicherkonsole"
+
+msgid "STQR-Fehler {0}"
+msgstr "STQR-Fehler {0}"
+
+msgid "SYSTEM"
+msgstr "SYSTEM"
+
+msgid "Schließen"
+msgstr "Schließen"
+
+msgid "Schlüssel"
+msgstr "Schlüssel"
+
+msgid "Schlüssel anlegen"
+msgstr "Schlüssel anlegen"
+
+msgid "Schlüsselabfrage abgebrochen."
+msgstr "Schlüsselabfrage abgebrochen."
+
+msgid "Schreibdurchsatz"
+msgstr "Schreibdurchsatz"
+
+msgid "Schreiben"
+msgstr "Schreiben"
+
+msgid "Schreibgeschützt"
+msgstr "Schreibgeschützt"
+
+msgid "Schreibzugriffe sperren"
+msgstr "Schreibzugriffe sperren"
+
+msgid "Schreibzugriffe werden wieder freigegeben."
+msgstr "Schreibzugriffe werden wieder freigegeben."
+
+msgid "Schutz"
+msgstr "Schutz"
+
+msgid "Secret Key"
+msgstr "Geheimer Schlüssel"
+
+msgid "Secret jetzt kopieren. Nach dem Schließen wird es nicht erneut angezeigt."
+msgstr "Secret jetzt kopieren. Nach dem Schließen wird es nicht erneut angezeigt."
+
+msgid "Sendequeue nicht verfügbar (WOULD_BLOCK)"
+msgstr "Sendequeue nicht verfügbar (WOULD_BLOCK)"
+
+msgid "Sendequeue voll (WOULD_BLOCK)"
+msgstr "Sendequeue voll (WOULD_BLOCK)"
+
+msgid "Shutdown-Auftrag vor Speicherung unterbrochen"
+msgstr "Shutdown-Auftrag vor Speicherung unterbrochen"
+
+msgid "Single-node"
+msgstr "Einzelne Node"
+
+msgid "Sitzung beendet."
+msgstr "Sitzung beendet."
+
+msgid "Socket"
+msgstr "Socket"
+
+msgid "Soll „{0}“ wirklich gelöscht werden?"
+msgstr "Soll „{0}“ wirklich gelöscht werden?"
+
+msgid "Speicher"
+msgstr "Speicher"
+
+msgid "Speicher hinzufügen"
+msgstr "Speicher hinzufügen"
+
+msgid "Speicher und Zustand im Überblick."
+msgstr "Speicher und Zustand im Überblick."
+
+msgid "Speicher wird vorbereitet"
+msgstr "Speicher wird vorbereitet"
+
+msgid "Speicher, Kontingente und Zugriffsrechte für jeden Bucket."
+msgstr "Speicher, Kontingente und Zugriffsrechte für jeden Bucket."
+
+msgid "Speicherbudget"
+msgstr "Speicherbudget"
+
+msgid "Speicherbudget (K/M/G/T/P)"
+msgstr "Speicherbudget (K/M/G/T/P)"
+
+msgid "Speicherbudget für „{0}“ gespeichert."
+msgstr "Speicherbudget für „{0}“ gespeichert."
+
+msgid "Speicherklasse"
+msgstr "Speicherklasse"
+
+msgid "Speichern"
+msgstr "Speichern"
+
+msgid "Speicherzugriffe · einschließlich RAM/mmap, Metadaten und Migration · kein Datenträger-I/O"
+msgstr "Speicherzugriffe · einschließlich RAM/mmap, Metadaten und Migration · kein Datenträger-I/O"
+
+msgid "Speicherzugriffe · inkl. RAM/mmap"
+msgstr "Speicherzugriffe · inkl. RAM/mmap"
+
+msgid "Speicherübersicht"
+msgstr "Speicherübersicht"
+
+msgid "Spezialdatei"
+msgstr "Spezialdatei"
+
+msgid "Sprache"
+msgstr "Sprache"
+
+msgid "Standard"
+msgstr "Standard"
+
+msgid "Statistik aktualisiert."
+msgstr "Statistik aktualisiert."
+
+msgid "Statistik eines zuständigen Volumes nicht verfügbar"
+msgstr "Statistik eines zuständigen Volumes nicht verfügbar"
+
+msgid "Statistiken veraltet"
+msgstr "Statistiken veraltet"
+
+msgid "Statistikpuffer voll"
+msgstr "Statistikpuffer voll"
+
+msgid "Statistikquelle stimmt nicht"
+msgstr "Statistikquelle stimmt nicht"
+
+msgid "Status"
+msgstr "Status"
+
+msgid "Storage"
+msgstr "Speicher"
+
+msgid "Storage console"
+msgstr "Speicherkonsole"
+
+msgid "Suche nach Objektschlüsseln; die Metadaten werden seitenweise im Client gelesen."
+msgstr "Suche nach Objektschlüsseln; die Metadaten werden seitenweise im Client gelesen."
+
+msgid "Suchen …"
+msgstr "Suchen …"
+
+msgid "Symbolischer Link"
+msgstr "Symbolischer Link"
+
+msgid "Synchronisieren"
+msgstr "Synchronisieren"
+
+msgid "System-Bucket-Platzierung"
+msgstr "System-Bucket-Platzierung"
+
+msgid "Teilweise inkompatibel"
+msgstr "Teilweise inkompatibel"
+
+msgid "Temporären Bucket anlegen"
+msgstr "Temporären Bucket anlegen"
+
+msgid "Temporären Bucket benennen"
+msgstr "Temporären Bucket benennen"
+
+msgid "Text anhängen"
+msgstr "Text anhängen"
+
+msgid "Trotzdem schließen"
+msgstr "Trotzdem schließen"
+
+msgid "Typische Objektgröße"
+msgstr "Typische Objektgröße"
+
+msgid "URI einer Cluster-Node"
+msgstr "URI einer Cluster-Node"
+
+msgid "USER MANAGEMENT"
+msgstr "BENUTZERVERWALTUNG"
+
+msgid "Umbenennen"
+msgstr "Umbenennen"
+
+msgid "Umstellung · {0} Bucket(s) ausstehend · Ziel v{1}"
+msgstr "Umstellung · {0} Bucket(s) ausstehend · Ziel v{1}"
+
+msgid "Unbegrenzt"
+msgstr "Unbegrenzt"
+
+msgid "Unbekannt"
+msgstr "Unbekannt"
+
+msgid "Unbekannte STQR-Version"
+msgstr "Unbekannte STQR-Version"
+
+msgid "Unbekannter Policy-Wert: {0}"
+msgstr "Unbekannter Policy-Wert: {0}"
+
+msgid "Unbekanntes Statistik-Schema"
+msgstr "Unbekanntes Statistik-Schema"
+
+msgid "Unerwartete Daten am Nachrichtenende"
+msgstr "Unerwartete Daten am Nachrichtenende"
+
+msgid "Unerwarteter Nachrichtentyp"
+msgstr "Unerwarteter Nachrichtentyp"
+
+msgid "Ungemountetes Blockdevice oder Dateiname in VOLUMES_DIR"
+msgstr "Ungemountetes Blockdevice oder Dateiname in VOLUMES_DIR"
+
+msgid "Ungültige Antwort der Node."
+msgstr "Ungültige Antwort der Node."
+
+msgid "Ungültige Blockdevice-Metadaten."
+msgstr "Ungültige Blockdevice-Metadaten."
+
+msgid "Ungültige Bucket-Folgeseite."
+msgstr "Ungültige Bucket-Folgeseite."
+
+msgid "Ungültige Challenge der Zielnode."
+msgstr "Ungültige Challenge der Zielnode."
+
+msgid "Ungültige Dateisystem-Metadaten."
+msgstr "Ungültige Dateisystem-Metadaten."
+
+msgid "Ungültige ID"
+msgstr "Ungültige ID"
+
+msgid "Ungültige ID."
+msgstr "Ungültige ID."
+
+msgid "Ungültige Objekt-ID."
+msgstr "Ungültige Objekt-ID."
+
+msgid "Ungültige PG-Folgeseite."
+msgstr "Ungültige PG-Folgeseite."
+
+msgid "Ungültige S3-Metadaten."
+msgstr "Ungültige S3-Metadaten."
+
+msgid "Ungültige Wachstumsgrenzen. Bitte erneut prüfen."
+msgstr "Ungültige Wachstumsgrenzen. Bitte erneut prüfen."
+
+msgid "Ungültiger Bucket-Schlüssel."
+msgstr "Ungültiger Bucket-Schlüssel."
+
+msgid "Ungültiger Folgecursor."
+msgstr "Ungültiger Folgecursor."
+
+msgid "Ungültiger Migrationsschlüssel."
+msgstr "Ungültiger Migrationsschlüssel."
+
+msgid "Ungültiger Plugin-Initializer."
+msgstr "Ungültiger Plugin-Initializer."
+
+msgid "Ungültiger Zielcluster oder eigene Cluster-ID."
+msgstr "Ungültiger Zielcluster oder eigene Cluster-ID."
+
+msgid "Ungültiger fs-log-Dateiname."
+msgstr "Ungültiger fs-log-Dateiname."
+
+msgid "Ungültiger gespeicherter Migrationszustand."
+msgstr "Ungültiger gespeicherter Migrationszustand."
+
+msgid "Ungültiges Bool"
+msgstr "Ungültiges Bool"
+
+msgid "Ungültiges Kompatibilitätsprofil der Zielnode."
+msgstr "Ungültiges Kompatibilitätsprofil der Zielnode."
+
+msgid "Ungültiges Statistikfragment"
+msgstr "Ungültiges Statistikfragment"
+
+msgid "Unverändert freigeben"
+msgstr "Unverändert freigeben"
+
+msgid "Unvollständige STQR-Nachricht"
+msgstr "Unvollständige STQR-Nachricht"
+
+msgid "Unvollständiges Quellobjekt {0}"
+msgstr "Unvollständiges Quellobjekt {0}"
+
+msgid "User"
+msgstr "User"
+
+msgid "User anlegen"
+msgstr "User anlegen"
+
+msgid "User anlegen & weiter"
+msgstr "User anlegen & weiter"
+
+msgid "User löschen"
+msgstr "User löschen"
+
+msgid "User löschen, wenn dies sein letzter Bucket ist"
+msgstr "User löschen, wenn dies sein letzter Bucket ist"
+
+msgid "User „{0}“ konnte nicht gelöscht werden: {1}"
+msgstr "User „{0}“ konnte nicht gelöscht werden: {1}"
+
+msgid "User „{0}“ wurde angelegt."
+msgstr "User „{0}“ wurde angelegt."
+
+msgid "User „{0}“ wurde gelöscht."
+msgstr "User „{0}“ wurde gelöscht."
+
+msgid "VOLUME DETAILS"
+msgstr "VOLUME-DETAILS"
+
+msgid "VOLUME MANAGEMENT"
+msgstr "VOLUME-VERWALTUNG"
+
+msgid "Varint overflow"
+msgstr "Varint overflow"
+
+msgid "Veraltetes Protokoll"
+msgstr "Veraltetes Protokoll"
+
+msgid "Verbinde …"
+msgstr "Verbinde …"
+
+msgid "Verbindung beendet. Bitte mit dem neuen Passwort erneut anmelden; bei unklarem Ausgang das bisherige Passwort versuchen."
+msgstr "Verbindung beendet. Bitte mit dem neuen Passwort erneut anmelden; bei unklarem Ausgang das bisherige Passwort versuchen."
+
+msgid "Verbindung unterbrochen. Ausgang unklar; Operations-ID: {0}"
+msgstr "Verbindung unterbrochen. Ausgang unklar; Operations-ID: {0}"
+
+msgid "Verbindung wird wiederhergestellt"
+msgstr "Verbindung wird wiederhergestellt"
+
+msgid "Verdoppeln"
+msgstr "Verdoppeln"
+
+msgid "Verfügbaren Platz neu prüfen"
+msgstr "Verfügbaren Platz neu prüfen"
+
+msgid "Verfügbarer Platz wird ermittelt …"
+msgstr "Verfügbarer Platz wird ermittelt …"
+
+msgid "Verfügbarer Speicher wird ermittelt …"
+msgstr "Verfügbarer Speicher wird ermittelt …"
+
+msgid "Verfügbares Blockdevice"
+msgstr "Verfügbares Blockdevice"
+
+msgid "Vergrößern"
+msgstr "Vergrößern"
+
+msgid "Vergrößerung beim Wiederanlauf rekonstruiert"
+msgstr "Vergrößerung beim Wiederanlauf rekonstruiert"
+
+msgid "Vergrößerung unterbrochen; aktuelle Kapazität prüfen und erneut anfordern"
+msgstr "Vergrößerung unterbrochen; aktuelle Kapazität prüfen und erneut anfordern"
+
+msgid "Verifikation fehlgeschlagen: {0}"
+msgstr "Verifikation fehlgeschlagen: {0}"
+
+msgid "Verkleinern wird vom Blockdevice-Format nicht unterstützt."
+msgstr "Verkleinern wird vom Blockdevice-Format nicht unterstützt."
+
+msgid "Verschlüsseln"
+msgstr "Verschlüsseln"
+
+msgid "Verschlüsselt"
+msgstr "Verschlüsselt"
+
+msgid "Verschlüsselten Bucket anlegen"
+msgstr "Verschlüsselten Bucket anlegen"
+
+msgid "Verschlüsselung fortsetzen"
+msgstr "Verschlüsselung fortsetzen"
+
+msgid "Verschlüsselung läuft"
+msgstr "Verschlüsselung läuft"
+
+msgid "Version inkompatibel"
+msgstr "Version inkompatibel"
+
+msgid "Verzeichnis wurde gelöscht."
+msgstr "Verzeichnis wurde gelöscht."
+
+msgid "Verzeichnis überschreitet das Leselimit von 64 MiB."
+msgstr "Verzeichnis überschreitet das Leselimit von 64 MiB."
+
+msgid "Veröffentlichte Adresse"
+msgstr "Veröffentlichte Adresse"
+
+msgid "Volle vorhandene Größe · nicht einstellbar"
+msgstr "Volle vorhandene Größe · nicht einstellbar"
+
+msgid "Volume auswählen …"
+msgstr "Volume auswählen …"
+
+msgid "Volume endgültig löschen"
+msgstr "Volume endgültig löschen"
+
+msgid "Volume erstellen"
+msgstr "Volume erstellen"
+
+msgid "Volume freigeben und aus der Konfiguration entfernen."
+msgstr "Volume freigeben und aus der Konfiguration entfernen."
+
+msgid "Volume für Placement freigegeben."
+msgstr "Volume für Placement freigegeben."
+
+msgid "Volume für die Wiederherstellung vorgemerkt. Weitere zugehörige Datenträger hinzufügen."
+msgstr "Volume für die Wiederherstellung vorgemerkt. Weitere zugehörige Datenträger hinzufügen."
+
+msgid "Volume hinzufügen"
+msgstr "Volume hinzufügen"
+
+msgid "Volume ist angelegt und wartet auf die PG-Listen. Erneut speichern setzt den Vorgang fort: {0}"
+msgstr "Volume ist angelegt und wartet auf die PG-Listen. Erneut speichern setzt den Vorgang fort: {0}"
+
+msgid "Volume konnte nicht vergrößert werden."
+msgstr "Volume konnte nicht vergrößert werden."
+
+msgid "Volume löschen"
+msgstr "Volume löschen"
+
+msgid "Volume nicht mehr eingebunden"
+msgstr "Volume nicht mehr eingebunden"
+
+msgid "Volume sicher entfernen"
+msgstr "Volume sicher entfernen"
+
+msgid "Volume umbenennen"
+msgstr "Volume umbenennen"
+
+msgid "Volume vergrößern"
+msgstr "Volume vergrößern"
+
+msgid "Volume vergrößert; Ansicht bitte aktualisieren: {0}"
+msgstr "Volume vergrößert; Ansicht bitte aktualisieren: {0}"
+
+msgid "Volume „{0}“ wurde hinzugefügt."
+msgstr "Volume „{0}“ wurde hinzugefügt."
+
+msgid "Volume-Aktivierung beim Wiederanlauf rekonstruiert"
+msgstr "Volume-Aktivierung beim Wiederanlauf rekonstruiert"
+
+msgid "Volume-Größe"
+msgstr "Volume-Größe"
+
+msgid "Volume-Größe neu eingelesen."
+msgstr "Volume-Größe neu eingelesen."
+
+msgid "Volume-ID"
+msgstr "Volume-ID"
+
+msgid "Volume-Name"
+msgstr "Volume-Name"
+
+msgid "Volume-Quelle"
+msgstr "Volume-Quelle"
+
+msgid "Volume-Verzeichnis"
+msgstr "Volume-Verzeichnis"
+
+msgid "Volumes"
+msgstr "Volumes"
+
+msgid "Volumes durchsuchen"
+msgstr "Volumes durchsuchen"
+
+msgid "Volumes durchsuchen …"
+msgstr "Volumes durchsuchen …"
+
+msgid "Volumes suchen …"
+msgstr "Volumes suchen …"
+
+msgid "Volumes verwalten. Kapazitäten im Blick behalten."
+msgstr "Volumes verwalten. Kapazitäten im Blick behalten."
+
+msgid "Volumes {0}"
+msgstr "Volumes {0}"
+
+msgid "Vorbereitung"
+msgstr "Vorbereitung"
+
+msgid "Vorbereitung läuft …"
+msgstr "Vorbereitung läuft …"
+
+msgid "Vorschau auf 256 KiB begrenzt."
+msgstr "Vorschau auf 256 KiB begrenzt."
+
+msgid "Vorübergehend herunterfahren"
+msgstr "Vorübergehend herunterfahren"
+
+msgid "WIEDERHERSTELLUNG"
+msgstr "WIEDERHERSTELLUNG"
+
+msgid "WORKSPACE"
+msgstr "ARBEITSBEREICH"
+
+msgid "Warte auf Statistikdaten"
+msgstr "Warte auf Statistikdaten"
+
+msgid "Warte auf ersten Snapshot …"
+msgstr "Warte auf ersten Snapshot …"
+
+msgid "Wartung"
+msgstr "Wartung"
+
+msgid "Wartungs-Shutdown wurde angefordert."
+msgstr "Wartungs-Shutdown wurde angefordert."
+
+msgid "Wartungsauftrag vor Speicherung unterbrochen"
+msgstr "Wartungsauftrag vor Speicherung unterbrochen"
+
+msgid "Weiter"
+msgstr "Weiter"
+
+msgid "Weitere Benutzer suchen"
+msgstr "Weitere Benutzer suchen"
+
+msgid "Weitere Einträge konnten nicht geladen werden."
+msgstr "Weitere Einträge konnten nicht geladen werden."
+
+msgid "Wenn die Node nicht zurückkommt, ihre Datenträger aber gerettet werden können. Die alte Node muss dauerhaft gestoppt oder vom Netz getrennt sein. Binde ihre Volumes anschließend auf einer anderen Node ein; betroffene Datenbereiche warten bis zur Übernahme."
+msgstr "Wenn die Node nicht zurückkommt, ihre Datenträger aber gerettet werden können. Die alte Node muss dauerhaft gestoppt oder vom Netz getrennt sein. Binde ihre Volumes anschließend auf einer anderen Node ein; betroffene Datenbereiche warten bis zur Übernahme."
+
+msgid "Wenn weder die Node noch ihre Daten wiederhergestellt werden können. Entfernt die Node dauerhaft aus dem Cluster. Ausschließlich dort vorhandene Daten gehen verloren. Die alte Node muss gestoppt oder vom Netz getrennt sein."
+msgstr "Wenn weder die Node noch ihre Daten wiederhergestellt werden können. Entfernt die Node dauerhaft aus dem Cluster. Ausschließlich dort vorhandene Daten gehen verloren. Die alte Node muss gestoppt oder vom Netz getrennt sein."
+
+msgid "Wer Zugriff hat, bestimmst du."
+msgstr "Wer Zugriff hat, bestimmst du."
+
+msgid "Whitelist"
+msgstr "Zulassungsliste"
+
+msgid "Whitelist (zulassen)"
+msgstr "Whitelist (zulassen)"
+
+msgid "Widerrufen"
+msgstr "Widerrufen"
+
+msgid "Widersprüchliche Statistikfragmente"
+msgstr "Widersprüchliche Statistikfragmente"
+
+msgid "Widersprüchliches Statistikfragment"
+msgstr "Widersprüchliches Statistikfragment"
+
+msgid "Wiederanlauf nach Cluster-Shutdown"
+msgstr "Wiederanlauf nach Cluster-Shutdown"
+
+msgid "Wiederanlauf nach Wartungs-Shutdown"
+msgstr "Wiederanlauf nach Wartungs-Shutdown"
+
+msgid "Wiederherstellung oder Wartung ist noch ausstehend."
+msgstr "Wiederherstellung oder Wartung ist noch ausstehend."
+
+msgid "Willkommen zurück."
+msgstr "Willkommen zurück."
+
+msgid "Wird beendet"
+msgstr "Wird beendet"
+
+msgid "Wird direkt im Volume-Verzeichnis angelegt. Bestehende Dateien werden nicht automatisch vergrößert."
+msgstr "Wird direkt im Volume-Verzeichnis angelegt. Bestehende Dateien werden nicht automatisch vergrößert."
+
+msgid "Wird geleert"
+msgstr "Wird geleert"
+
+msgid "Wird gelöscht"
+msgstr "Wird gelöscht"
+
+msgid "Wird umgestellt · PG v"
+msgstr "Wird umgestellt · PG v"
+
+msgid "Wird vergrößert …"
+msgstr "Wird vergrößert …"
+
+msgid "Workspace"
+msgstr "Arbeitsbereich"
+
+msgid "Wähle die vorhandenen Datenträger der ersetzten Node aus. Zusammengehörige Volumes müssen gemeinsam übernommen werden."
+msgstr "Wähle die vorhandenen Datenträger der ersetzten Node aus. Zusammengehörige Volumes müssen gemeinsam übernommen werden."
+
+msgid "ZUGANGSDATEN"
+msgstr "ZUGANGSDATEN"
+
+msgid "Zielcluster ist noch nicht bereit für den Beitritt."
+msgstr "Zielcluster ist noch nicht bereit für den Beitritt."
+
+msgid "Zielcluster ist noch nicht bereit."
+msgstr "Zielcluster ist noch nicht bereit."
+
+msgid "Zielnode hat die Challenge verweigert."
+msgstr "Zielnode hat die Challenge verweigert."
+
+msgid "Zielnode ist nicht erreichbar."
+msgstr "Zielnode ist nicht erreichbar."
+
+msgid "Zielnode unterstützt den Dashboard-Beitritt nicht."
+msgstr "Zielnode unterstützt den Dashboard-Beitritt nicht."
+
+msgid "Zone"
+msgstr "Zone"
+
+msgid "Zu große STQR-Länge"
+msgstr "Zu große STQR-Länge"
+
+msgid "Zu viele Benutzer für die Statistik"
+msgstr "Zu viele Benutzer für die Statistik"
+
+msgid "Zu viele Statistikquellen"
+msgstr "Zu viele Statistikquellen"
+
+msgid "Zugewiesene Placement Group fehlt."
+msgstr "Zugewiesene Placement Group fehlt."
+
+msgid "Zugriff"
+msgstr "Zugriff"
+
+msgid "Zugriff auf das Dashboard verweigert."
+msgstr "Zugriff auf das Dashboard verweigert."
+
+msgid "Zugriff für {0}"
+msgstr "Zugriff für {0}"
+
+msgid "Zugriff für {0} entfernen"
+msgstr "Zugriff für {0} entfernen"
+
+msgid "Zugriffsrechte"
+msgstr "Zugriffsrechte"
+
+msgid "Zusicherung unterdeckt · {0} Reserve fehlt"
+msgstr "Zusicherung unterdeckt · {0} Reserve fehlt"
+
+msgid "Zustand"
+msgstr "Zustand"
+
+msgid "Zusätzlich"
+msgstr "Zusätzlich"
+
+msgid "Zusätzlichen Device-Platz übernehmen"
+msgstr "Zusätzlichen Device-Platz übernehmen"
+
+msgid "Zusätzlicher Platz des bereits vergrößerten Devices wird vollständig ins Volume übernommen. Die LV- oder Partitionsgröße selbst wird nicht verändert."
+msgstr "Zusätzlicher Platz des bereits vergrößerten Devices wird vollständig ins Volume übernommen. Die LV- oder Partitionsgröße selbst wird nicht verändert."
+
+msgid "Zyklus im Dateisystem-Index."
+msgstr "Zyklus im Dateisystem-Index."
+
+msgid "Zyklus im Verzeichnisbaum."
+msgstr "Zyklus im Verzeichnisbaum."
+
+msgid "auf deinen Speicher."
+msgstr "auf deinen Speicher."
+
+msgid "aufklappen"
+msgstr "aufklappen"
+
+msgid "bereits genutzt"
+msgstr "bereits genutzt"
+
+msgid "diese Node"
+msgstr "diese Node"
+
+msgid "einklappen"
+msgstr "einklappen"
+
+msgid "geschützt"
+msgstr "geschützt"
+
+msgid "gesperrt"
+msgstr "gesperrt"
+
+msgid "insgesamt gelesen"
+msgstr "insgesamt gelesen"
+
+msgid "insgesamt geschrieben"
+msgstr "insgesamt geschrieben"
+
+msgid "logisch"
+msgstr "logisch"
+
+msgid "nutzbar"
+msgstr "nutzbar"
+
+msgid "physisch geschützt"
+msgstr "physisch geschützt"
+
+msgid "seit Node-Start"
+msgstr "seit Node-Start"
+
+msgid "unbekannt"
+msgstr "unbekannt"
+
+msgid "varint overflow"
+msgstr "varint overflow"
+
+msgid "verfügbar"
+msgstr "verfügbar"
+
+msgid "von"
+msgstr "von"
+
+msgid "von {0}"
+msgstr "von {0}"
+
+msgid "z. B. storage-01"
+msgstr "z. B. storage-01"
+
+msgid "{0} Bereich(e) nicht verfügbar"
+msgstr "{0} Bereich(e) nicht verfügbar"
+
+msgid "{0} Bucket(s): Replikaziel nicht erfüllt · {1} Kopie(n) fehlen"
+msgstr "{0} Bucket(s): Replikaziel nicht erfüllt · {1} Kopie(n) fehlen"
+
+msgid "{0} Bytes"
+msgstr "{0} Bytes"
+
+msgid "{0} Bytes Kontingent"
+msgstr "{0} Bytes Kontingent"
+
+msgid "{0} Bytes belegt"
+msgstr "{0} Bytes belegt"
+
+msgid "{0} Fehler/s"
+msgstr "{0} Fehler/s"
+
+msgid "{0} Kopie"
+msgstr "{0} Kopie"
+
+msgid "{0} Kopien"
+msgstr "{0} Kopien"
+
+msgid "{0} NODE"
+msgstr "{0} NODE"
+
+msgid "{0} NODES"
+msgstr "{0} NODES"
+
+msgid "{0} Nodes"
+msgstr "{0} Nodes"
+
+msgid "{0} Prozent"
+msgstr "{0} Prozent"
+
+msgid "{0} User"
+msgstr "{0} User"
+
+msgid "{0} VOLUMES"
+msgstr "{0} VOLUMES"
+
+msgid "{0} aktiv{1}"
+msgstr "{0} aktiv{1}"
+
+msgid "{0} auf {1} vergrößert"
+msgstr "{0} auf {1} vergrößert"
+
+msgid "{0} frei · {1}"
+msgstr "{0} frei · {1}"
+
+msgid "{0} frei{1}{2}"
+msgstr "{0} frei{1}{2}"
+
+msgid "{0} garantiert{1}"
+msgstr "{0} garantiert{1}"
+
+msgid "{0} geladen"
+msgstr "{0} geladen"
+
+msgid "{0} von {1} geladen"
+msgstr "{0} von {1} geladen"
+
+msgid "{0} von {1} physisch belegt; {2} frei; {3}"
+msgstr "{0} von {1} physisch belegt; {2} frei; {3}"
+
+msgid "{0} · Präfix {1}-"
+msgstr "{0} · Präfix {1}-"
+
+msgid "{0} · letztes abgeschlossenes Messintervall, darunter ø mit einer Woche Halbwertszeit"
+msgstr "{0} · letztes abgeschlossenes Messintervall, darunter ø mit einer Woche Halbwertszeit"
+
+msgid "{0}/{1} Kopien · {2} Bereich(e) unvollständig · {3} Kopie(n) fehlen"
+msgstr "{0}/{1} Kopien · {2} Bereich(e) unvollständig · {3} Kopie(n) fehlen"
+
+msgid "· 0 bis"
+msgstr "· 0 bis"
+
+msgid "· Budgetgrenze:"
+msgstr "· Budgetgrenze:"
+
+msgid "· Umstellung läuft"
+msgstr "· Umstellung läuft"
+
+msgid "· Volume ausgefallen"
+msgstr "· Volume ausgefallen"
+
+msgid "· bereits eingebunden"
+msgstr "· bereits eingebunden"
+
+msgid "· logische Belegung nicht verfügbar"
+msgstr "· logische Belegung nicht verfügbar"
+
+msgid "· vorgemerkt"
+msgstr "· vorgemerkt"
+
+msgid "· {0} im Drain"
+msgstr "· {0} im Drain"
+
+msgid "Ältere Lower-Dateireferenzen benötigen einen aktuellen Dateisystem-Client."
+msgstr "Ältere Lower-Dateireferenzen benötigen einen aktuellen Dateisystem-Client."
+
+msgid "Änderungen benötigen exklusiven Bucket-Zugriff. Angeschlossene NBD-/Blockdevice-Clients vorher trennen. Größen können nur vergrößert werden."
+msgstr "Änderungen benötigen exklusiven Bucket-Zugriff. Angeschlossene NBD-/Blockdevice-Clients vorher trennen. Größen können nur vergrößert werden."
+
+msgid "Änderungen speichern"
+msgstr "Änderungen speichern"
+
+msgid "Öffentlich lesbar"
+msgstr "Öffentlich lesbar"
+
+msgid "Öffentlicher Schlüssel des Benutzers fehlt."
+msgstr "Öffentlicher Schlüssel des Benutzers fehlt."
+
+msgid "Öffnen"
+msgstr "Öffnen"
+
+msgid "Übernahme läuft …"
+msgstr "Übernahme läuft …"
+
+msgid "Übertragen"
+msgstr "Übertragen"
+
+msgid "Überträgt die Daten auf andere Nodes und fährt diese Node nach Abschluss herunter. Benötigt genügend freien Zielspeicher; bis dahin wartet die Migration."
+msgstr "Überträgt die Daten auf andere Nodes und fährt diese Node nach Abschluss herunter. Benötigt genügend freien Zielspeicher; bis dahin wartet die Migration."
+
+msgid "„{0}“ behält seine persistenten Daten und Zuständigkeiten. Lokale RAM-Inhalte gehen beim Beenden verloren. Betroffene Anfragen warten, bis die Node wieder gestartet wurde."
+msgstr "„{0}“ behält seine persistenten Daten und Zuständigkeiten. Lokale RAM-Inhalte gehen beim Beenden verloren. Betroffene Anfragen warten, bis die Node wieder gestartet wurde."
+
+msgid "„{0}“ durch neue Hardware ersetzen."
+msgstr "„{0}“ durch neue Hardware ersetzen."
+
+msgid "„{0}“ löschen?"
+msgstr "„{0}“ löschen?"
+
+msgid "„{0}“ und seine Payload werden gelöscht."
+msgstr "„{0}“ und seine Payload werden gelöscht."
+
+msgid "„{0}“ wird dauerhaft entfernt. Alle verbleibenden Nodes müssen die Änderung bestätigen."
+msgstr "„{0}“ wird dauerhaft entfernt. Alle verbleibenden Nodes müssen die Änderung bestätigen."
+
+msgid "„{0}“ wird erst freigegeben, wenn alle benötigten Objekte sicher auf geeigneten Zielvolumes liegen."
+msgstr "„{0}“ wird erst freigegeben, wenn alle benötigten Objekte sicher auf geeigneten Zielvolumes liegen."
+
+msgid "„{0}“ übergibt seine Daten an andere Nodes und scheidet danach aus dem Cluster aus."
+msgstr "„{0}“ übergibt seine Daten an andere Nodes und scheidet danach aus dem Cluster aus."
+
+msgid "↻ Größe neu einlesen"
+msgstr "↻ Größe neu einlesen"
+
+msgid "▤ Datei"
+msgstr "▤ Datei"
+
+msgid "▥ RAM"
+msgstr "▥ RAM"
+
+msgid "▧ Blockdevice"
+msgstr "▧ Blockdevice"
+
+msgid "＋ Benutzer hinzufügen"
+msgstr "＋ Benutzer hinzufügen"
+
+msgid "＋ Bucket anlegen"
+msgstr "＋ Bucket anlegen"
+
+msgid "＋ User anlegen"
+msgstr "＋ User anlegen"
+
+msgid "＋ Volume hinzufügen"
+msgstr "＋ Volume hinzufügen"

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
+import {gettext, locale} from './i18n.js';
 // Display-only formatting. Editable size inputs retain their exact byte value.
-const quantity=new Intl.NumberFormat('de-DE',{maximumFractionDigits:1});
+const quantity=new Intl.NumberFormat(locale,{maximumFractionDigits:1});
 export function formatNumber(value){
  if(value==null||typeof value==='number'&&!Number.isFinite(value))return '—';
  return quantity.format(value);
@@ -22,6 +23,6 @@ export function formatRate(value){
  return `${formatNumber(amount)} ${units[index]}/s`;
 }
 export function ratePairHTML(value){return `<strong class="rate-current">${formatRate(value?.last)}</strong><small class="rate-average">ø ${formatRate(value?.average)}</small>`}
-const errorQuantity=new Intl.NumberFormat('de-DE',{maximumSignificantDigits:3});
-export function formatErrorRate(value){return typeof value==='number'&&Number.isFinite(value)&&value>=0?`${errorQuantity.format(value)} Fehler/s`:'—'}
+const errorQuantity=new Intl.NumberFormat(locale,{maximumSignificantDigits:3});
+export function formatErrorRate(value){return typeof value==='number'&&Number.isFinite(value)&&value>=0?gettext("{0} Fehler/s", errorQuantity.format(value)):'—'}
 export function errorRatePairHTML(value){return `<strong class="rate-current">${formatErrorRate(value?.last)}</strong><small class="rate-average">ø ${formatErrorRate(value?.average)}</small>`}

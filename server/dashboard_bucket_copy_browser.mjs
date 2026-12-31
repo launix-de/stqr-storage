@@ -4,7 +4,7 @@ const require=createRequire(import.meta.url),{chromium}=require(process.env.STQR
 let input='';for await(const chunk of process.stdin)input+=chunk;
 const cfg=JSON.parse(input),browser=await chromium.launch({executablePath:process.env.STQR_TEST_BROWSER_EXECUTABLE??'/usr/bin/google-chrome',headless:true,args:['--no-sandbox']});
 try{
- const context=await browser.newContext({timezoneId:'Europe/Berlin'});await context.grantPermissions(['clipboard-read','clipboard-write'],{origin:cfg.url});
+ const context=await browser.newContext({locale:'de-DE',timezoneId:'Europe/Berlin'});await context.grantPermissions(['clipboard-read','clipboard-write'],{origin:cfg.url});
  const page=await context.newPage();await page.clock.setFixedTime(new Date('2026-11-30T14:05:59+01:00'));await page.goto(cfg.url);
  await page.locator('#username').fill(cfg.username);await page.locator('#password').fill(cfg.password);await page.locator('#login-form button[type=submit]').click();await page.locator('[data-view="buckets"]').click();
  const id=cfg.id,button=page.locator(`[data-copy-bucket-name="${id}"]`);await button.waitFor();

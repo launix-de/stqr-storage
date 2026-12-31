@@ -1,0 +1,2655 @@
+# STQR dashboard
+# SPDX-License-Identifier: GPL-3.0-only
+msgid ""
+msgstr ""
+"Project-Id-Version: STQR\n"
+"PO-Revision-Date: 2026-12-31 00:00+0000\n"
+"Last-Translator: STQR contributors\n"
+"Language-Team: STQR\n"
+"Language: zh-CN\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+msgid "(deaktiviert)"
+msgstr "（已禁用）"
+
+msgid "(offline)"
+msgstr "（离线）"
+
+msgid "1 Node"
+msgstr "1 个节点"
+
+msgid "1M (Blockdevices)"
+msgstr "1M（块设备）"
+
+msgid "ACL speichern"
+msgstr "保存访问控制列表"
+
+msgid "ADMIN CONSOLE"
+msgstr "管理控制台"
+
+msgid "Abbrechen"
+msgstr "取消"
+
+msgid "Abmelden"
+msgstr "退出登录"
+
+msgid "Abrechnung"
+msgstr "计量方式"
+
+msgid "Access Key"
+msgstr "访问密钥"
+
+msgid "Admin-Dateivolume: wächst bei Platzbedarf automatisch. Die Startgröße ist keine Obergrenze."
+msgstr "管理文件卷会按需自动扩容，初始大小并非上限。"
+
+msgid "Admin-Volume Startgröße"
+msgstr "管理卷初始大小"
+
+msgid "Administrator"
+msgstr "管理员"
+
+msgid "Administratoren haben Zugriff auf alle Buckets."
+msgstr "管理员有权访问所有存储桶。"
+
+msgid "Administratoren haben immer Zugriff. Schreiben schließt Lesen immer ein. Änderungen an Freigaben werden sofort gespeichert."
+msgstr "管理员始终拥有访问权。写权限包含读权限。授权更改立即保存。"
+
+msgid "Administratoren verwalten die Node. Benutzer erhalten Zugriff auf freigegebene Buckets."
+msgstr "管理员负责管理节点。用户可以访问已获授权的存储桶。"
+
+msgid "Aktionen"
+msgstr "操作"
+
+msgid "Aktiv"
+msgstr "使用中"
+
+msgid "Aktiv · v{0}"
+msgstr "活动 · 版本 {0}"
+
+msgid "Aktualisieren"
+msgstr "刷新"
+
+msgid "Aktuell genutzt: {0} von {1}. Arbeitsspeicher dieser Node: {2}. Mindestens 16 MiB pro Node."
+msgstr "已用 {0} / {1}。节点内存：{2}。每个节点至少需要 16 MiB。"
+
+msgid "Aktuell sind höchstens {0} möglich. Bitte verfügbaren Platz erneut prüfen."
+msgstr "当前上限为 {0}。请重新检查可用空间。"
+
+msgid "Alle"
+msgstr "全部"
+
+msgid "Alle Admins"
+msgstr "所有管理员"
+
+msgid "Alle Datenvolumes müssen aktiv und leer sein."
+msgstr "所有数据卷必须处于活动状态且为空。"
+
+msgid "Alle Größen sind physische Bytes."
+msgstr "所有大小均为物理字节数。"
+
+msgid "Alle Konten im Cluster"
+msgstr "集群中的所有账户"
+
+msgid "Alle Nodes gemeinsam beenden. Persistente Daten bleiben erhalten; RAM-Inhalte gehen bei einem vollständigen Neustart verloren."
+msgstr "同时关闭所有节点。持久化数据将保留，全部重启会丢失内存内容。"
+
+msgid "Alle Nodes und Volumes an einem Ort. Änderungen werden live übertragen."
+msgstr "集中查看所有节点和存储卷，变更实时更新。"
+
+msgid "Alle Werte sind Bytes. Das Admin-Dateivolume wächst automatisch; die Startgröße ist kein festes Limit."
+msgstr "所有数值以字节为单位。管理文件卷可在初始大小的基础上自动扩容。"
+
+msgid "Alt-Bucket als CoW-Snapshot sichern"
+msgstr "将原桶保存为写时复制快照"
+
+msgid "Alt-Bucket umbenennen"
+msgstr "重命名原桶"
+
+msgid "Alte Freigaben sperren"
+msgstr "撤销原授权"
+
+msgid "Alte ID aus Katalog lösen"
+msgstr "从目录中移除原 ID"
+
+msgid "Alte ID freigeben"
+msgstr "释放原 ID"
+
+msgid "Anhängen"
+msgstr "追加"
+
+msgid "Anlegen"
+msgstr "创建"
+
+msgid "Anmelden"
+msgstr "登录"
+
+msgid "Anmeldung an der Zielnode fehlgeschlagen; ein Administratorkonto ist erforderlich."
+msgstr "无法登录目标节点，需要管理员账户。"
+
+msgid "Anmeldung nicht möglich."
+msgstr "无法登录。"
+
+msgid "Antwort auf ungesendete Operation"
+msgstr "收到未发送操作的响应"
+
+msgid "Antwort der Zielnode konnte nicht gelesen werden."
+msgstr "无法读取目标节点的响应。"
+
+msgid "Antwort-Opcode stimmt nicht"
+msgstr "响应操作码不匹配"
+
+msgid "Anzahl der Kopien"
+msgstr "副本数量"
+
+msgid "Anzeigename"
+msgstr "显示名称"
+
+msgid "Arbeitsspeicher"
+msgstr "内存"
+
+msgid "Arbeitsspeicher wird ermittelt …"
+msgstr "正在检查内存…"
+
+msgid "Arbeitsspeicherlimit gespeichert."
+msgstr "已保存内存限制。"
+
+msgid "Auf dem Volume-Dateisystem sind weniger als 256K verfügbar."
+msgstr "卷文件系统的可用空间不足 256K。"
+
+msgid "Auf jeder Node"
+msgstr "每个节点"
+
+msgid "Ausgehängt"
+msgstr "已卸载"
+
+msgid "Ausgeschieden"
+msgstr "已退出集群"
+
+msgid "Ausgeschlossen"
+msgstr "已排除"
+
+msgid "Ausgewählte Volumes übernehmen"
+msgstr "接管所选存储卷"
+
+msgid "Aushängen & entfernen"
+msgstr "卸载并移除"
+
+msgid "Aushängen ↗"
+msgstr "卸载 ↗"
+
+msgid "Ausschließen"
+msgstr "排除"
+
+msgid "Ausschließlich auf dieser Node vorhandene Daten gehen verloren. Für einen vorübergehenden Neustart nutze stattdessen Wartung."
+msgstr "仅存于此节点的数据将丢失。如需临时重启，请使用维护功能。"
+
+msgid "Ausschluss beim Wiederanlauf rekonstruiert"
+msgstr "重启后已恢复排除操作"
+
+msgid "Ausschluss fehlgeschlagen ({0})."
+msgstr "排除失败（{0}）。"
+
+msgid "Ausschluss läuft. Der Abschluss wird geprüft."
+msgstr "正在排除节点并检查完成状态。"
+
+msgid "Ausschlussauftrag vor Bindung unterbrochen"
+msgstr "排除请求在绑定前中断"
+
+msgid "Ausstehend"
+msgstr "待处理"
+
+msgid "Automatisch"
+msgstr "自动"
+
+msgid "BENUTZERKONTINGENT"
+msgstr "用户配额"
+
+msgid "BUCKET MANAGEMENT"
+msgstr "存储桶管理"
+
+msgid "Bearbeiten"
+msgstr "编辑"
+
+msgid "Begrenzt die RAM-Volumes dieser Node; 0 nutzt den freien System-RAM. Neustart erforderlich."
+msgstr "限制此节点的内存卷容量。设为 0 使用系统空闲内存。需要重启。"
+
+msgid "Bei verschlüsselten Buckets werden zuerst alle Freigabeschlüssel im Browser mit dem bisherigen und neuen Passwort neu verpackt. Danach wird das Kontopasswort geändert."
+msgstr "对于加密桶，浏览器会先用当前密码和新密码重新封装所有授权密钥，再更改账户密码。"
+
+msgid "Beim Formatieren gehen vorhandene Daten verloren."
+msgstr "格式化将清除现有数据。"
+
+msgid "Beim ersten Start findest du die Zugangsdaten in deiner Node-Konfiguration unter"
+msgstr "首次启动时，登录凭据位于节点配置的"
+
+msgid "Beitreten"
+msgstr "加入"
+
+msgid "Beitritt"
+msgstr "正在加入"
+
+msgid "Beitritt erfordert eine Node ohne Anwendungs-Buckets."
+msgstr "节点上不能有应用存储桶才能加入集群。"
+
+msgid "Beitritt ist nur auf einer eigenständigen Node verfügbar."
+msgstr "只有独立节点才能加入集群。"
+
+msgid "Beitritt konnte nicht vorbereitet werden ("
+msgstr "无法准备加入集群 ("
+
+msgid "Beitritt läuft. Die Node wartet auf die Aufnahme durch den Cluster …"
+msgstr "正在加入，等待集群接纳此节点…"
+
+msgid "Beitritt läuft. Diese Node wartet auf die Aufnahme durch den Cluster. Anschließend kannst du dich mit einem Administratorkonto des Zielclusters anmelden."
+msgstr "正在等待集群接纳此节点。加入后，请使用目标集群的管理员账户登录。"
+
+msgid "Beitritt nicht möglich ("
+msgstr "无法加入集群 ("
+
+msgid "Belegt"
+msgstr "已用"
+
+msgid "Belegung des COW-Verbunds noch nicht als Statistik verfügbar"
+msgstr "写时复制组用量统计尚不可用"
+
+msgid "Belegung einer zuständigen Node nicht verfügbar"
+msgstr "所属节点用量不可用"
+
+msgid "Belegung nicht verfügbar"
+msgstr "占用未知"
+
+msgid "Belegung nicht verfügbar · {0}"
+msgstr "占用未知 · {0}"
+
+msgid "Belegung während des Placement-Wechsels noch nicht verfügbar"
+msgstr "放置变更期间用量不可用"
+
+msgid "Benutzer"
+msgstr "用户"
+
+msgid "Benutzer auswählen"
+msgstr "选择用户"
+
+msgid "Benutzer durchsuchen"
+msgstr "搜索用户"
+
+msgid "Benutzer entfernen"
+msgstr "移除用户"
+
+msgid "Benutzer freigeben"
+msgstr "授权用户"
+
+msgid "Benutzer nicht gefunden."
+msgstr "未找到用户。"
+
+msgid "Benutzer suchen"
+msgstr "查找用户"
+
+msgid "Benutzer werden geladen …"
+msgstr "正在加载用户…"
+
+msgid "Benutzerdefiniert ("
+msgstr "自定义 ("
+
+msgid "Benutzerfreigaben verpacken"
+msgstr "为用户封装密钥"
+
+msgid "Benutzerkonten"
+msgstr "用户账户"
+
+msgid "Benutzerkonten und Passwörter an einem Ort verwalten."
+msgstr "集中管理用户账户和密码。"
+
+msgid "Benutzerkonto"
+msgstr "普通用户"
+
+msgid "Benutzername"
+msgstr "用户名"
+
+msgid "Benutzername oder Passwort ist nicht korrekt."
+msgstr "用户名或密码错误。"
+
+msgid "Benutzerzugriffe"
+msgstr "用户访问权限"
+
+msgid "Bereit"
+msgstr "就绪"
+
+msgid "Bestehend: {0}"
+msgstr "现有：{0}"
+
+msgid "Bestehende Einstellung"
+msgstr "当前设置"
+
+msgid "Bestehender Benutzer"
+msgstr "现有用户"
+
+msgid "Bestätigen"
+msgstr "确认"
+
+msgid "Betriebs- und garantierte Reserve"
+msgstr "运行与保障预留空间"
+
+msgid "Betriebsreserve"
+msgstr "运行预留空间"
+
+msgid "Bildvorschau bis 8 MiB. Die vollständige Payload steht als Download bereit."
+msgstr "图片预览上限为 8 MiB。请下载完整数据。"
+
+msgid "Bis zu 72 UTF-8-Bytes."
+msgstr "最多 72 个 UTF-8 字节。"
+
+msgid "Bisher"
+msgstr "当前"
+
+msgid "Bisher {0} · zusätzlich verfügbar {1} · maximal {2}. K/M/G/T/P = 1024er-Schritte; 4-KiB-Ausrichtung. Bestehende Objekte und die Volume-ID bleiben erhalten."
+msgstr "当前 {0} · 可增加 {1} · 上限 {2}。K/M/G/T/P 按 1024 进位，按 4 KiB 对齐。保留已有对象和卷 ID。"
+
+msgid "Bisheriges Passwort (für verschlüsselte Buckets)"
+msgstr "当前密码（用于加密桶）"
+
+msgid "Bitte die unterbrochene Änderung mit demselben neuen Passwort fortsetzen."
+msgstr "请使用相同的新密码继续中断的更改。"
+
+msgid "Bitte ein verfügbares Device auswählen."
+msgstr "请选择可用设备。"
+
+msgid "Bitte eine Größe wie 50M, 2G oder 0 eingeben."
+msgstr "请输入大小，例如 50M、2G 或 0。"
+
+msgid "Bitte eine Größe wie 50M, 2G oder 52428800 eingeben."
+msgstr "请输入大小，例如 50M、2G 或 52428800。"
+
+msgid "Bitte eine Placement Group auswählen."
+msgstr "请选择放置组。"
+
+msgid "Bitte eine ganze Kopienzahl zwischen 1 und 65535 eingeben."
+msgstr "请输入 1 至 65535 之间的整数作为副本数。"
+
+msgid "Bitte eine gültige HTTP-URI der Zielnode eingeben."
+msgstr "请输入有效的目标节点 HTTP URI。"
+
+msgid "Bitte eine nichtnegative ganze Bytezahl eingeben."
+msgstr "请输入非负整数字节数。"
+
+msgid "Bitte einen Prozentwert von 1 bis 50 eingeben."
+msgstr "请输入 1 至 50 之间的百分比。"
+
+msgid "Bitte einen ganzzahligen Prozentwert von 1 bis 50 eingeben."
+msgstr "请输入 1 至 50 之间的整数百分比。"
+
+msgid "Bitte mindestens ein Volume auswählen."
+msgstr "请至少选择一个卷。"
+
+msgid "Blacklist"
+msgstr "阻止列表"
+
+msgid "Blacklist (ausschließen)"
+msgstr "阻止列表（排除）"
+
+msgid "Bleibt für diesen Bucket geschützt."
+msgstr "为此桶预留。"
+
+msgid "Blockdevices · {0}"
+msgstr "块设备 · {0}"
+
+msgid "Bootstrap-Admin"
+msgstr "初始管理员"
+
+msgid "Bucket Ende-zu-Ende verschlüsseln"
+msgstr "对存储桶进行端到端加密"
+
+msgid "Bucket anlegen"
+msgstr "创建存储桶"
+
+msgid "Bucket entsperren"
+msgstr "解锁存储桶"
+
+msgid "Bucket ist angelegt."
+msgstr "存储桶已创建。"
+
+msgid "Bucket kopieren"
+msgstr "复制存储桶"
+
+msgid "Bucket löschen"
+msgstr "删除存储桶"
+
+msgid "Bucket sperren"
+msgstr "锁定存储桶"
+
+msgid "Bucket umbenennen"
+msgstr "重命名存储桶"
+
+msgid "Bucket wird gelöscht."
+msgstr "正在删除存储桶。"
+
+msgid "Bucket wird umgestellt."
+msgstr "存储桶正在切换。"
+
+msgid "Bucket wurde angelegt."
+msgstr "已创建存储桶。"
+
+msgid "Bucket wurde entsperrt."
+msgstr "已解锁存储桶。"
+
+msgid "Bucket wurde gesperrt."
+msgstr "已锁定存储桶。"
+
+msgid "Bucket wurde kopiert. Benutzerfreigaben können jetzt eingerichtet werden."
+msgstr "存储桶已复制。现在可以配置授权。"
+
+msgid "Bucket wurde umbenannt."
+msgstr "已重命名存储桶。"
+
+msgid "Bucket „{0}“ ist noch nicht mit dem neuen Passwort erreichbar."
+msgstr "尚无法用新密码访问存储桶“{0}”。"
+
+msgid "Bucket „{0}“ ist verschlüsselt."
+msgstr "存储桶“{0}”已加密。"
+
+msgid "Bucket „{0}“ kann mit keinem der beiden Passwörter geöffnet werden."
+msgstr "两个密码均无法打开存储桶“{0}”。"
+
+msgid "Bucket „{0}“ konnte nicht gelöscht werden: {1}"
+msgstr "无法删除存储桶“{0}”：{1}"
+
+msgid "Bucket-Bereinigung"
+msgstr "清理存储桶"
+
+msgid "Bucket-Einstellungen gespeichert."
+msgstr "已保存存储桶设置。"
+
+msgid "Bucket-Kontingent"
+msgstr "存储桶配额"
+
+msgid "Bucket-Name"
+msgstr "存储桶名称"
+
+msgid "Bucket-Name kopieren"
+msgstr "复制桶名"
+
+msgid "Bucket-Name kopiert"
+msgstr "已复制桶名"
+
+msgid "Bucket-Schlüssel"
+msgstr "存储桶密钥"
+
+msgid "Bucket-Schlüssel öffnen"
+msgstr "解锁桶密钥"
+
+msgid "Bucket-Statistik einer zuständigen Node fehlt"
+msgstr "缺少所属节点的桶统计数据"
+
+msgid "Bucket-Verschlüsselung fortsetzen"
+msgstr "继续加密存储桶"
+
+msgid "Bucket-Verschlüsselung läuft"
+msgstr "正在加密存储桶"
+
+msgid "Bucket-Verschlüsselung vorbereiten"
+msgstr "准备加密存储桶"
+
+msgid "Buckets"
+msgstr "存储桶"
+
+msgid "Buckets durchsuchen"
+msgstr "搜索存储桶"
+
+msgid "Buckets durchsuchen …"
+msgstr "搜索存储桶…"
+
+msgid "Buckets löschen, die nur diesem User gehören"
+msgstr "删除仅属于此用户的存储桶"
+
+msgid "Buckets werden geladen …"
+msgstr "正在加载存储桶…"
+
+msgid "Bytes"
+msgstr "字节"
+
+msgid "CLUSTER BEITRETEN"
+msgstr "加入集群"
+
+msgid "CLUSTER RECOVERY"
+msgstr "集群恢复"
+
+msgid "Cluster herunterfahren"
+msgstr "关闭集群"
+
+msgid "Cluster-Administrator"
+msgstr "集群管理员"
+
+msgid "Cluster-ID"
+msgstr "集群 ID"
+
+msgid "Cluster-Shutdown wurde angefordert."
+msgstr "已请求关闭集群。"
+
+msgid "Clusteränderung"
+msgstr "集群变更"
+
+msgid "DIESE NODE"
+msgstr "本节点"
+
+msgid "DU"
+msgstr "你"
+
+msgid "Das Admin-Volume bleibt für Systemdaten eingebunden"
+msgstr "管理卷保持挂载以存放系统数据"
+
+msgid "Das Byte-Budget ist zu groß."
+msgstr "字节限额过大。"
+
+msgid "Das Gerät hat mehrere Namen. Bitte zuerst die unterbrochene Umbenennung abschließen."
+msgstr "设备有多个名称。请先完成中断的重命名。"
+
+msgid "Das Initialpasswort aus stqr.yaml ist noch aktiv."
+msgstr "仍在使用 stqr.yaml 中的初始密码。"
+
+msgid "Das Passwort bleibt in diesem Browser und wird nicht an den Server gesendet."
+msgstr "密码仅保留在浏览器中，不会发送给服务器。"
+
+msgid "Das Passwort darf maximal 72 UTF-8-Bytes lang sein."
+msgstr "密码最多为 72 个 UTF-8 字节。"
+
+msgid "Das Passwort passt nicht zum Benutzerkonto."
+msgstr "密码与账户不匹配。"
+
+msgid "Das Root-Objekt ist kein gültiges Verzeichnis."
+msgstr "根对象不是有效目录。"
+
+msgid "Das bestehende Budget ist größer als der freie Speicher. Es kann unverändert bleiben."
+msgstr "现有限额超过空闲空间。可以保持不变。"
+
+msgid "Das bisherige Passwort passt nicht zum Benutzerkonto."
+msgstr "当前密码与账户不匹配。"
+
+msgid "Das eigene Benutzerkonto wurde nicht gefunden."
+msgstr "未找到你的账户。"
+
+msgid "Das eigene Konto kann nicht gelöscht werden"
+msgstr "无法删除自己的账户"
+
+msgid "Das eigene Konto kann nicht gelöscht werden."
+msgstr "无法删除自己的账户。"
+
+msgid "Das gemeinsame Budget gilt für alle mit dem Benutzernamen-Präfix angelegten Buckets. 0 ist ein Null-Byte-Budget und sperrt neue Buckets sowie zusätzlichen Speicher. Dafür muss die bisherige logische Nutzung 0 sein."
+msgstr "以此用户名为前缀创建的所有桶共享此限额。设为 0 将禁止新建桶和增加存储，且当前逻辑用量须为 0。"
+
+msgid "Das physische Device ist noch nicht größer als das Volume. Zuerst z. B. das LVM-LV erweitern und anschließend hier erneut prüfen."
+msgstr "设备容量尚未超过存储卷。请先扩容底层设备（如 LVM 逻辑卷），然后重新检查。"
+
+msgid "Datei"
+msgstr "文件"
+
+msgid "Datei wurde während des Lesens geändert. Bitte erneut laden."
+msgstr "读取时文件已更改。请重新加载。"
+
+msgid "Datei, ungemountetes Blockdevice oder RAM"
+msgstr "文件、未挂载的块设备或内存"
+
+msgid "Dateien anklicken zum Herunterladen. Ordner erstellen, Umbenennen, Hochladen und Löschen sind für eine spätere Version geplant."
+msgstr "点击文件下载。创建文件夹、重命名、上传和删除功能计划在后续版本提供。"
+
+msgid "Dateien · {0}"
+msgstr "文件 · {0}"
+
+msgid "Dateiname"
+msgstr "文件名"
+
+msgid "Dateiname suchen …"
+msgstr "搜索文件名…"
+
+msgid "Dateiname: 1–32 Bytes, ohne Schrägstrich oder Nullbyte."
+msgstr "文件名长度为 1 至 32 字节，不得包含斜杠或空字节。"
+
+msgid "Dateisystem verfügbar (df): {0}. K/M/G/T/P = 1024er-Schritte."
+msgstr "文件系统可用空间 (df)：{0}。K/M/G/T/P 按 1024 进位。"
+
+msgid "Dateisystem-Objekt wurde entfernt."
+msgstr "文件系统对象已移除。"
+
+msgid "Dateisystem-Transaktion hat sich geändert. Bitte erneut laden."
+msgstr "文件系统事务已更改。请重新加载。"
+
+msgid "Dateisystem-Transaktion wurde gerade abgeschlossen; bitte erneut laden."
+msgstr "文件系统事务刚刚完成。请重新加载。"
+
+msgid "Dateivolume"
+msgstr "文件卷"
+
+msgid "Daten migrieren & Node entfernen"
+msgstr "迁移数据并移除节点"
+
+msgid "Datenträger formatieren"
+msgstr "格式化设备"
+
+msgid "Datenträger nicht zugeordnet"
+msgstr "未分配的设备"
+
+msgid "Datenträger prüfen & vormerken"
+msgstr "检查并标记设备"
+
+msgid "Datenträger unverändert freigegeben."
+msgstr "设备已原样释放。"
+
+msgid "Datenverzeichnis"
+msgstr "数据目录"
+
+msgid "Deaktiviert"
+msgstr "已禁用"
+
+msgid "Defekte Node dauerhaft ausschließen"
+msgstr "永久排除故障节点"
+
+msgid "Defekte Node mit Datenträgern ersetzen"
+msgstr "保留设备并替换故障节点"
+
+msgid "Defekte Node ohne Datenträger entfernen"
+msgstr "移除无法恢复设备的故障节点"
+
+msgid "Dein Speicher. Im Überblick."
+msgstr "存储一览。"
+
+msgid "Deine Node. Deine Einstellungen."
+msgstr "节点设置。"
+
+msgid "Der Auftrag läuft noch. Bitte denselben Auftrag erneut prüfen; die Operations-ID bleibt erhalten."
+msgstr "操作仍在进行。请使用相同的操作 ID 再次检查。"
+
+msgid "Der Benutzer für den Migrationsschlüssel ist nicht verfügbar."
+msgstr "迁移密钥对应的用户不可用。"
+
+msgid "Der Bucket ist bereits angelegt. Ohne erfolgreiche Initialisierung fortfahren und den Dialog schließen?"
+msgstr "桶已创建。是否在初始化未完成时关闭？"
+
+msgid "Der Bucket und alle darin gespeicherten Objekte werden gelöscht."
+msgstr "将删除该桶及其所有对象。"
+
+msgid "Der Bucket-Name ist für das Suffix „-encrypting“ zu lang."
+msgstr "桶名过长，无法添加“-encrypting”后缀。"
+
+msgid "Der Datenträger ist unbekannt, beschädigt oder gehört zu einem anderen Cluster. Er wurde unverändert freigegeben."
+msgstr "设备未知、已损坏或属于其他集群。已原样释放。"
+
+msgid "Der Name muss 1 bis 255 UTF-8-Bytes lang sein."
+msgstr "名称长度须为 1 至 255 个 UTF-8 字节。"
+
+msgid "Der Volume-Filter wurde geändert. Bitte zuerst die PG prüfen."
+msgstr "卷筛选条件已更改。请先检查放置组。"
+
+msgid "Der Zielbucket ist angelegt. Kopieren erneut versuchen: {0}"
+msgstr "目标桶已创建。重试复制： {0}"
+
+msgid "Der Zielname ist bereits belegt."
+msgstr "目标名称已被占用。"
+
+msgid "Der neue Benutzer ist nicht mehr vorhanden."
+msgstr "新用户已不存在。"
+
+msgid "Details"
+msgstr "详情"
+
+msgid "Details für {0}"
+msgstr "{0} 的详细信息"
+
+msgid "Device auswählen …"
+msgstr "选择设备…"
+
+msgid "Die Benutzerfreigabe fehlt noch:"
+msgstr "用户授权尚未完成："
+
+msgid "Die Datenbereiche bleiben bis zur Übernahme der geretteten Volumes gesperrt. Binde die Datenträger anschließend auf einer verbleibenden oder neuen Node ein."
+msgstr "在接管恢复的卷之前，数据范围将保持锁定。请将设备挂载到现有或新节点。"
+
+msgid "Die Größe muss ein Vielfaches von 4096 Bytes sein (4 KiB)."
+msgstr "大小须为 4096 字节（4 KiB）的整数倍。"
+
+msgid "Die Größe muss mindestens {0} betragen und in int64 passen."
+msgstr "大小至少为 {0}，且不能超出 int64 范围。"
+
+msgid "Die Identitäten sind unveränderlich. Das initiale Passwort steht in der geschützten YAML-Datei; Accounts mit Passwort-Hashes liegen im Admin-Volume."
+msgstr "身份不可更改。初始密码保存在受保护的 YAML 文件中，账户凭据存放在管理卷中。"
+
+msgid "Die Konfiguration wurde zwischenzeitlich geändert. Bitte schließen und erneut öffnen."
+msgstr "配置已更改。请关闭并重新打开此对话框。"
+
+msgid "Die Node führt bereits einen Beitritt oder eine Wartung aus."
+msgstr "节点正在加入集群或维护中。"
+
+msgid "Die Node gehört bereits zu einem Cluster."
+msgstr "此节点已属于某个集群。"
+
+msgid "Die Node ist gestoppt oder vom Client- und Peer-Netz getrennt."
+msgstr "节点已停机或已断开客户端及对等网络。"
+
+msgid "Die Node kann ihrem eigenen Cluster nicht beitreten."
+msgstr "节点无法加入自己的集群。"
+
+msgid "Die Node muss online und im normalen Betriebszustand sein."
+msgstr "节点必须在线并正常运行。"
+
+msgid "Die Node wartet auf die Aufnahme durch den Cluster. Bitte anschließend mit dem Zielkonto anmelden."
+msgstr "此节点正在等待加入集群。加入后，请使用目标集群账户登录。"
+
+msgid "Die Placement Group legt die Storage-Einstellungen und die minimale Kopienzahl fest. Für diesen Bucket sind mehr Kopien möglich."
+msgstr "放置组定义存储设置和最少副本数。此桶可使用更多副本。"
+
+msgid "Die Protokollversion der Zielnode unterstützt diesen Dashboard-Beitritt nicht."
+msgstr "目标协议版本不支持通过控制台加入集群。"
+
+msgid "Die Schlüssel verwenden die vorhandenen Bucket-Rechte dieses Users. Endpoint: /s3"
+msgstr "密钥使用此用户的桶权限。端点：/s3"
+
+msgid "Die Sitzung ist abgelaufen. Bitte erneut anmelden."
+msgstr "会话已过期，请重新登录。"
+
+msgid "Die Zielnode verweigert den Zugriff. Adminrechte und erlaubte Quellnetze prüfen."
+msgstr "目标节点拒绝访问。请检查管理员权限和允许的源网络。"
+
+msgid "Die alte Node ist dauerhaft gestoppt oder vollständig vom Client- und Peer-Netz getrennt."
+msgstr "旧节点已永久停机或与客户端和对等网络完全断开。"
+
+msgid "Die echte IPv4-/IPv6-Adresse der Verbindung zählt. Forwarded-Header werden nicht vertraut."
+msgstr "使用实际连接的 IPv4 或 IPv6 地址，忽略转发请求头。"
+
+msgid "Die eigene Rolle kann nicht geändert werden"
+msgstr "无法更改自己的角色"
+
+msgid "Die lokale Konfiguration wurde geändert. Bitte den Beitritt erneut starten."
+msgstr "本地配置已更改。请重新发起加入请求。"
+
+msgid "Die volle vorhandene Device-Größe wird genutzt. Die Größe ist nicht einstellbar; ein bestehendes STQR-Format kann nach Vergrößerung über Rescan erweitert werden."
+msgstr "将使用整个设备，无法调整大小。已有 STQR 设备扩容后可重新扫描以使用新增空间。"
+
+msgid "Die vorbereiteten Volumes mit einem bestehenden Cluster verbinden."
+msgstr "将已准备的存储卷连接到现有集群。"
+
+msgid "Diese Datei benötigt den schreibgeschützten Basis-Bucket; bitte über den Overlay-Client öffnen."
+msgstr "此文件需要只读基础桶。请用叠加层客户端打开。"
+
+msgid "Diese Einstellung gilt für den gesamten Cluster. Jede Node verwendet höchstens die Hälfte ihres Arbeitsspeichers."
+msgstr "此设置适用于整个集群。每个节点最多使用一半内存。"
+
+msgid "Diese Node einem Cluster hinzufügen"
+msgstr "将此节点加入集群"
+
+msgid "Diese Node ist kein aktives Clustermitglied."
+msgstr "此节点不是活动集群成员。"
+
+msgid "Diese Node und ihre leeren Datenvolumes werden aufgenommen. Benutzer, Placement Groups und Zugriffsregeln übernimmt sie vom Zielcluster."
+msgstr "此节点及其空数据卷将加入集群。用户、放置组和访问规则取自目标集群。"
+
+msgid "Diese Node-ID ist im Zielcluster bereits bekannt."
+msgstr "目标集群中已存在此节点 ID。"
+
+msgid "Dieser Bucket ist ein Overlay und benötigt seinen Basis-Bucket. Bitte über den Overlay-Client öffnen."
+msgstr "此叠加桶需要基础桶。请用叠加层客户端打开。"
+
+msgid "Dieser Bucket kann nicht verschlüsselt werden."
+msgstr "此存储桶无法加密。"
+
+msgid "Dieser verschlüsselte Bucket hat noch keine Freigabe."
+msgstr "此加密桶尚未授权。"
+
+msgid "Dieses Benutzerkonto kann sich anschließend nicht mehr anmelden."
+msgstr "此账户将无法再登录。"
+
+msgid "Direkt auf deiner Node."
+msgstr "直接在节点上操作。"
+
+msgid "ETag"
+msgstr "ETag"
+
+msgid "EVERYWHERE · Multinode-Replikation folgt"
+msgstr "EVERYWHERE · 后续支持多节点复制"
+
+msgid "Eigenes Passwort jetzt ändern →"
+msgstr "立即更改密码 →"
+
+msgid "Ein CIDR pro Zeile. Leer erlaubt alle Adressen. Änderungen gelten sofort, auch für diese Verbindung."
+msgstr "每行一个 CIDR。留空允许所有地址。更改立即生效，包括当前连接。"
+
+msgid "Ein Datenvolume enthält noch Daten oder gespeicherte Operationen."
+msgstr "某数据卷仍包含数据或已保存的操作。"
+
+msgid "Ein Datenvolume enthält noch Platzierungsdaten."
+msgstr "某数据卷仍包含放置数据。"
+
+msgid "Ein Platz für deine Objekte."
+msgstr "管理你的对象。"
+
+msgid "Ein Storage-Volume kann hier nur vergrößert werden."
+msgstr "此处仅可扩容存储卷。"
+
+msgid "Ein klarer Blick"
+msgstr "存储状况"
+
+msgid "Ein neues Benutzerkonto mit Zugriff auf freigegebene Buckets."
+msgstr "创建可访问已授权桶的用户账户。"
+
+msgid "Ein neues Volume für"
+msgstr "新存储卷所属节点"
+
+msgid "Ein unformatiertes Device wird beim Hinzufügen formatiert. Wähle das Ziel bewusst aus."
+msgstr "添加时会格式化尚未格式化的设备。请谨慎选择目标。"
+
+msgid "Ein verständlicher Name für diese Node."
+msgstr "此节点的易记名称。"
+
+msgid "Eine Bucket-Verschlüsselung läuft bereits."
+msgstr "已有存储桶正在加密。"
+
+msgid "Eine Cluster-Adresse kann nicht aufgelöst werden."
+msgstr "无法解析集群地址。"
+
+msgid "Eine Clusteränderung ist noch ausstehend."
+msgstr "仍有待处理的集群变更。"
+
+msgid "Eine Konfiguration für alle zugeordneten Buckets."
+msgstr "所有关联桶共用一套配置。"
+
+msgid "Eine Node. Dein gesamter Speicher."
+msgstr "单个节点，集中存储。"
+
+msgid "Eine PG-Umstellung läuft bereits. Bitte später fortsetzen."
+msgstr "放置组正在切换。请稍后继续。"
+
+msgid "Eine Schlüsselabfrage ist bereits geöffnet."
+msgstr "密钥对话框已打开。"
+
+msgid "Eine andere Passwortänderung läuft bereits."
+msgstr "另一项密码更改正在进行。"
+
+msgid "Eine ausgewählte PG fehlt. Das Volume bleibt für Placement gesperrt."
+msgstr "所选放置组缺失。此卷仍禁止数据放置。"
+
+msgid "Eine bestehende Freigabe erlaubt Anhängen ohne Lesen. Bitte ihre Rechte vor der Verschlüsselung anpassen."
+msgstr "某项授权允许追加但不允许读取。请在加密前调整权限。"
+
+msgid "Eine Änderung gilt für alle zugeordneten Buckets. Nicht erreichbare Bereiche warten auf ihre Wiederkehr."
+msgstr "更改将应用于所有关联桶。不可用范围将等待恢复。"
+
+msgid "Einige Einstellungen sind gespeichert und werden nach einem Neustart aktiv."
+msgstr "部分已保存的设置将在重启后生效。"
+
+msgid "Einstellung gespeichert."
+msgstr "已保存设置。"
+
+msgid "Einstellungen"
+msgstr "设置"
+
+msgid "Einstellungen einzeln speichern. Das Arbeitsspeicherlimit gilt für alle Nodes."
+msgstr "请分别保存各项设置。内存限制适用于所有节点。"
+
+msgid "Einstellungen · {0}"
+msgstr "设置 · {0}"
+
+msgid "Eintrag ohne Listenschlüssel."
+msgstr "条目缺少列表键。"
+
+msgid "Einträge werden geladen …"
+msgstr "正在加载条目…"
+
+msgid "Entfernen"
+msgstr "移除"
+
+msgid "Entfernen wurde vor dem Draining-Commit unterbrochen; Volume bleibt eingebunden"
+msgstr "移除操作在提交清空前中断。该卷仍处于挂载状态。"
+
+msgid "Entschlüsselung freigeben"
+msgstr "允许解密"
+
+msgid "Erhält Lesen & Schreiben (inklusive Anhängen und Löschen)."
+msgstr "授予读写权限，包括追加和删除。"
+
+msgid "Erlaubte Subnetze"
+msgstr "允许的子网"
+
+msgid "Erneut versuchen"
+msgstr "重试"
+
+msgid "Ersatz mit geretteten Datenträgern vorbereiten"
+msgstr "准备使用恢复的设备进行替换"
+
+msgid "Ersatz vorbereitet. Die geretteten Volumes können jetzt eingebunden werden."
+msgstr "已准备好替换。现在可以挂载已恢复的卷。"
+
+msgid "Ersetzen vorbereiten"
+msgstr "准备替换"
+
+msgid "Erste verschlüsselte Freigabe"
+msgstr "首次加密授权"
+
+msgid "Erstellt einen neuen Bucket mit denselben Speichereinstellungen. Benutzerfreigaben werden separat vergeben."
+msgstr "创建存储设置相同的新桶。用户授权需另行配置。"
+
+msgid "Failure Domain"
+msgstr "故障域"
+
+msgid "Fehler"
+msgstr "错误"
+
+msgid "Fehler {0}"
+msgstr "错误 {0}"
+
+msgid "Fenster geschlossen."
+msgstr "窗口已关闭。"
+
+msgid "Format"
+msgstr "格式"
+
+msgid "Format (optional)"
+msgstr "格式（可选）"
+
+msgid "Format-Plugin ist nicht installiert."
+msgstr "未安装格式插件。"
+
+msgid "Format-Plugins konnten nicht geladen werden."
+msgstr "无法加载格式插件。"
+
+msgid "Format-Plugins sind nicht verfügbar."
+msgstr "格式插件不可用。"
+
+msgid "Formatbindung oder Initialisierung fehlt noch:"
+msgstr "格式绑定或初始化尚未完成："
+
+msgid "Formatliste nicht verfügbar. Ein Bucket ohne Format kann trotzdem angelegt werden: {0}"
+msgstr "格式列表不可用。仍可创建未指定格式的桶： {0}"
+
+msgid "Frei (ungeklärt)"
+msgstr "空闲（待确认）"
+
+msgid "Freier RAM: {0}{1}. K/M/G/T/P = 1024er-Schritte."
+msgstr "可用内存：{0}{1}。K/M/G/T/P 按 1024 进位。"
+
+msgid "Freier Speicher wird ermittelt …"
+msgstr "正在检查可用空间…"
+
+msgid "Freigabe beim Wiederanlauf rekonstruiert"
+msgstr "重启后已恢复释放操作"
+
+msgid "Freigabe erneut versuchen"
+msgstr "重试授权"
+
+msgid "Freigaben"
+msgstr "授权"
+
+msgid "Freigeben"
+msgstr "释放"
+
+msgid "Für Neustart herunterfahren"
+msgstr "关闭以便重启"
+
+msgid "Für Updates oder einen Neustart. Persistente Daten bleiben auf dieser Node und werden nicht migriert. Lokale RAM-Inhalte gehen beim Beenden verloren. Zugriffe, die diese Node benötigen, warten auf ihre Rückkehr. Starte den Dienst anschließend wieder."
+msgstr "用于更新或重启。持久化数据保留在此节点。关机时本地内存内容将丢失。依赖此节点的请求会等待其恢复。完成后请重新启动服务。"
+
+msgid "Für das Dashboard ist ein Administratorkonto erforderlich."
+msgstr "登录控制台需要管理员账户。"
+
+msgid "Für die Initialisierung eines verschlüsselten Formats zuerst einen Benutzer freigeben."
+msgstr "初始化加密格式前，请先授权用户。"
+
+msgid "Für die spätere Cache-Implementierung reserviert. Neustart erforderlich."
+msgstr "为后续缓存功能预留。需要重启。"
+
+msgid "Für die übernommenen Datenbereiche reserviert"
+msgstr "为已接管的数据范围预留"
+
+msgid "Für diesen Benutzer fehlt ein öffentlicher Schlüssel."
+msgstr "此用户没有公钥。"
+
+msgid "Für jede Freigabe wird ein aktiver Benutzer mit öffentlichem Schlüssel benötigt."
+msgstr "每项授权都需要持有公钥的活动用户。"
+
+msgid "Für jede Kopie muss eine eigene geeignete Node verfügbar sein."
+msgstr "每个副本都需要独立的合适节点。"
+
+msgid "Für neue Daten nutzbar"
+msgstr "可用于新数据"
+
+msgid "Für verschlüsselte Buckets wird das bisherige Passwort benötigt."
+msgstr "加密桶需要当前密码。"
+
+msgid "GEMEINSAMER SPEICHER"
+msgstr "共享存储"
+
+msgid "GERETTET"
+msgstr "已恢复"
+
+msgid "Garantierter Platz"
+msgstr "保障空间"
+
+msgid "Garantierter Platz darf die maximale Größe nicht überschreiten."
+msgstr "保障空间不能超过最大容量。"
+
+msgid "Gelöschter User"
+msgstr "已删除的用户"
+
+msgid "Gemeinsam genutzte Buckets bleiben erhalten. Die Daten der ausgewählten Buckets werden unwiderruflich gelöscht."
+msgstr "保留共享桶。所选桶中的数据将被永久删除。"
+
+msgid "Gemeinsame Storage-Einstellungen."
+msgstr "共享存储设置。"
+
+msgid "Generation"
+msgstr "代次"
+
+msgid "Geplant aus dem Cluster entfernen"
+msgstr "按计划移出集群"
+
+msgid "Gerettete Datenbereiche wurden übernommen."
+msgstr "已接管恢复的数据范围。"
+
+msgid "Gerettete Volumes"
+msgstr "已恢复的存储卷"
+
+msgid "Geräte werden gesucht …"
+msgstr "正在扫描设备…"
+
+msgid "Geräte-ID"
+msgstr "设备 ID"
+
+msgid "Gesamtzahl derzeit unbekannt"
+msgstr "总数暂时未知"
+
+msgid "Gesamtzahl unbekannt"
+msgstr "总数未知"
+
+msgid "Gesperrt"
+msgstr "已锁定"
+
+msgid "Geändert"
+msgstr "修改时间"
+
+msgid "Gleichnamigen Bucket anlegen"
+msgstr "创建同名存储桶"
+
+msgid "Globale Benutzer-Übersicht"
+msgstr "全局用户概览"
+
+msgid "Globale Bucket-Übersicht"
+msgstr "全局存储桶概览"
+
+msgid "Grenzen konnten nicht geladen werden. Bitte erneut prüfen."
+msgstr "无法加载限制。请重新检查。"
+
+msgid "Größe"
+msgstr "大小"
+
+msgid "Größe (Bytes, K/M/G/T)"
+msgstr "大小（字节、K/M/G/T）"
+
+msgid "Größe als Bytes oder mit K/M/G/T eingeben."
+msgstr "请输入字节数或使用 K/M/G/T。"
+
+msgid "Größe kann nicht exakt dargestellt werden."
+msgstr "无法精确表示此大小。"
+
+msgid "Größe muss ein positives Vielfaches von 512 Bytes sein."
+msgstr "大小必须为 512 字节的正整数倍。"
+
+msgid "Größe ändern"
+msgstr "调整大小"
+
+msgid "HDD darf bei Bedarf auf SSD liegen. SSD bleibt auf SSD."
+msgstr "HDD 数据必要时可放在 SSD 上，SSD 数据仅放在 SSD 上。"
+
+msgid "HTTP und WebSocket auf derselben Adresse. Neustart erforderlich."
+msgstr "HTTP 和 WebSocket 共用此地址。需要重启。"
+
+msgid "HTTP · INTRANET"
+msgstr "HTTP · 内网"
+
+msgid "HTTP-Bind-Adresse"
+msgstr "HTTP 绑定地址"
+
+msgid "Hauptnavigation"
+msgstr "主导航"
+
+msgid "Herunterfahren"
+msgstr "关闭"
+
+msgid "Historische Lower-Segmente benötigen einen Overlay-Client."
+msgstr "旧版下层分段需要叠加层客户端。"
+
+msgid "Host"
+msgstr "主机"
+
+msgid "I/O-Fehler"
+msgstr "I/O 错误"
+
+msgid "I/O-Fehler im Cluster"
+msgstr "集群 I/O 错误"
+
+msgid "I/O-Fehler im Cluster: —"
+msgstr "集群 I/O 错误：—"
+
+msgid "Ich akzeptiere den Verlust der nicht wiederherstellbaren Daten."
+msgstr "我接受无法恢复的数据丢失。"
+
+msgid "Identität & Bootstrap"
+msgstr "身份与初始化"
+
+msgid "Identitäten und Zugangsdaten bleiben geschützt."
+msgstr "身份和凭据仍受保护。"
+
+msgid "In PG-Volume-Listen aufnehmen"
+msgstr "加入放置组卷列表"
+
+msgid "In dieser Sitzung: {0} Objekt kopiert und verifiziert."
+msgstr "本次会话已复制并验证 {0} 个对象。"
+
+msgid "In dieser Sitzung: {0} Objekte kopiert und verifiziert."
+msgstr "本次会话已复制并验证 {0} 个对象。"
+
+msgid "Initialisierung erneut versuchen"
+msgstr "重试初始化"
+
+msgid "Initialisierung unvollständig"
+msgstr "初始化未完成"
+
+msgid "Invalid maxPendingBytes"
+msgstr "maxPendingBytes 无效"
+
+msgid "Jede Kopie benötigt eine eigene geeignete Node. Bei Änderungen bleibt die bisherige Garantie bis zum Abschluss der Umstellung aktiv."
+msgstr "每个副本需要独立的合适节点。切换完成前继续执行原保障。"
+
+msgid "Jede Node"
+msgstr "每个节点"
+
+msgid "Join cluster"
+msgstr "加入集群"
+
+msgid "Join cluster →"
+msgstr "加入集群 →"
+
+msgid "K/M/G/T/P oder eine Bytezahl."
+msgstr "K/M/G/T/P 或字节数。"
+
+msgid "KOOPERATIVES AUSHÄNGEN"
+msgstr "安全卸载"
+
+msgid "Kapazität"
+msgstr "容量"
+
+msgid "Kapazität & System-Volume"
+msgstr "容量与系统卷"
+
+msgid "Kapazität für RAM-Volumes"
+msgstr "内存卷容量"
+
+msgid "Kapazität wird noch ermittelt."
+msgstr "仍在检查容量。"
+
+msgid "Kein Benutzer mit einem verpackten Bucket-Schlüssel vorhanden."
+msgstr "没有用户持有封装的桶密钥。"
+
+msgid "Kein Schlüssel verfügbar"
+msgstr "没有可用密钥"
+
+msgid "Kein Zugriff"
+msgstr "无权限"
+
+msgid "Kein ausreichender freier RAM bzw. kein RAM-Budget verfügbar."
+msgstr "可用内存或内存限额不足。"
+
+msgid "Kein entschlüsselbarer Bucket-Schlüssel vorhanden. Bitte die ursprüngliche Freigabe wiederherstellen."
+msgstr "没有可解密的桶密钥。请恢复原授权。"
+
+msgid "Kein gespeicherter Migrationszustand gefunden."
+msgstr "未找到保存的迁移状态。"
+
+msgid "Keine Kapazität verfügbar"
+msgstr "没有可用容量"
+
+msgid "Keine S3-Schlüssel vorhanden."
+msgstr "暂无 S3 密钥。"
+
+msgid "Keine Verbindung zur Node"
+msgstr "未连接节点"
+
+msgid "Keine neuen Platzierungen auf diesem Volume."
+msgstr "停止在此卷上放置新数据。"
+
+msgid "Keine passenden Benutzer."
+msgstr "没有匹配用户。"
+
+msgid "Keine passenden Buckets."
+msgstr "没有匹配的存储桶。"
+
+msgid "Keine passenden Einträge."
+msgstr "没有匹配条目。"
+
+msgid "Keine passenden Volumes gefunden."
+msgstr "没有匹配的存储卷。"
+
+msgid "Keine verfügbaren ungemounteten Devices"
+msgstr "没有可用的未挂载设备"
+
+msgid "Keine weitere bekannte Node verfügbar."
+msgstr "没有其他可用的已知节点。"
+
+msgid "Keine zusätzliche Freigabe"
+msgstr "不额外授权"
+
+msgid "Keine zusätzliche Vorgabe"
+msgstr "无额外限制"
+
+msgid "Keine · Single-node"
+msgstr "无 · 单节点"
+
+msgid "Klartext-Bucket vertraulich löschen"
+msgstr "安全删除明文桶"
+
+msgid "Klasse"
+msgstr "类别"
+
+msgid "Kontingent"
+msgstr "配额"
+
+msgid "Kontingent für {0}"
+msgstr "{0} 的配额"
+
+msgid "Kontingent ist zu groß."
+msgstr "配额过大。"
+
+msgid "Kontingent muss zwischen {0} und {1} liegen."
+msgstr "配额必须介于 {0} 和 {1} 之间。"
+
+msgid "Kooperativ aushängen und entfernen"
+msgstr "安全清空并移除"
+
+msgid "Kooperatives Aushängen wird fortgesetzt"
+msgstr "正在继续安全移除"
+
+msgid "Kooperatives Aushängen wurde gestartet."
+msgstr "已开始安全卸载。"
+
+msgid "Kopie(n)"
+msgstr "个副本"
+
+msgid "Kopien"
+msgstr "副本"
+
+msgid "Kopieren"
+msgstr "复制"
+
+msgid "Kopieren erneut versuchen"
+msgstr "重试复制"
+
+msgid "Kopieren nicht möglich. Bitte die ID markieren und manuell kopieren."
+msgstr "无法复制。请选择 ID 并手动复制。"
+
+msgid "LOCAL STORAGE"
+msgstr "本地存储"
+
+msgid "Leeren & herunterfahren"
+msgstr "清空并关闭"
+
+msgid "Lesedurchsatz"
+msgstr "读取吞吐量"
+
+msgid "Lesen"
+msgstr "读取"
+
+msgid "Lesen & Anhängen"
+msgstr "读取和追加"
+
+msgid "Lesen & Schreiben"
+msgstr "读取和写入"
+
+msgid "Lesen / Schreiben"
+msgstr "读 / 写"
+
+msgid "Lesen und Schreiben · seit Node-Start"
+msgstr "读写总量 · 自节点启动以来"
+
+msgid "Letzte 64 KiB lesen"
+msgstr "读取最后 64 KiB"
+
+msgid "Letztes abgeschlossenes Messintervall pro Sekunde · ø mit einer Woche Halbwertszeit"
+msgstr "上个完整统计周期的每秒速率 · 半衰期为一周的平均值"
+
+msgid "Liste"
+msgstr "列表"
+
+msgid "Live · alle 3 Sekunden"
+msgstr "实时 · 每 3 秒更新"
+
+msgid "Logisch"
+msgstr "逻辑"
+
+msgid "Logische Belegung benötigt getrennte Range-Statistiken"
+msgstr "逻辑用量需要独立的范围统计"
+
+msgid "Logische Belegung ungepinnter Kopien noch nicht verfügbar"
+msgstr "未固定副本的逻辑用量尚不可用"
+
+msgid "Logische Bytes"
+msgstr "逻辑字节"
+
+msgid "Logische Nutzdaten · Summe aller Buckets"
+msgstr "逻辑数据 · 所有存储桶合计"
+
+msgid "Logische Nutzdaten · alle meldenden Nodes"
+msgstr "逻辑数据 · 所有上报节点"
+
+msgid "Logs · {0}"
+msgstr "日志 · {0}"
+
+msgid "Lokale Administration"
+msgstr "本地管理"
+
+msgid "Lower-Segmente benötigen einen Overlay-Client."
+msgstr "下层分段需要叠加层客户端。"
+
+msgid "Löschen"
+msgstr "删除"
+
+msgid "Löschung ausstehend"
+msgstr "等待删除"
+
+msgid "Löschung fehlgeschlagen"
+msgstr "删除失败"
+
+msgid "Maximal {0} verfügbar."
+msgstr "最多可用 {0}。"
+
+msgid "Maximale Größe"
+msgstr "最大容量"
+
+msgid "Maximaler Anteil des Arbeitsspeichers pro Node (%)"
+msgstr "每个节点的内存使用上限 (%)"
+
+msgid "Maximaler Arbeitsspeicher"
+msgstr "最大内存"
+
+msgid "Maximum"
+msgstr "最大值"
+
+msgid "Maximum verwenden"
+msgstr "使用最大值"
+
+msgid "Melde dich mit deinem Administratorkonto an."
+msgstr "请使用管理员账户登录。"
+
+msgid "Message body must be bytes"
+msgstr "消息体必须是字节"
+
+msgid "Metadaten"
+msgstr "元数据"
+
+msgid "Migration abgeschlossen"
+msgstr "迁移完成"
+
+msgid "Migration unterbrochen."
+msgstr "迁移中断。"
+
+msgid "Migration wird vorbereitet …"
+msgstr "正在准备迁移…"
+
+msgid "Mindestens eine Node muss im Cluster verbleiben."
+msgstr "集群中必须至少保留一个节点。"
+
+msgid "Mindestens eine weitere Node muss im Cluster verbleiben."
+msgstr "集群中必须至少保留一个其他节点。"
+
+msgid "Minimum der PG: {0}. Zusätzliche Kopien benötigen geeignete Nodes und freien Platz."
+msgstr "放置组最少副本数：{0}。额外副本需要合适的节点和可用空间。"
+
+msgid "NODE CONFIGURATION"
+msgstr "节点配置"
+
+msgid "NODE VERWALTEN"
+msgstr "管理节点"
+
+msgid "Nach einer externen Vergrößerung, z. B. mit LVM, wird zusätzlicher Platz crashsicher ins Layout übernommen."
+msgstr "通过 LVM 等方式外部扩容后，可将新增空间安全纳入布局，即使崩溃也能恢复。"
+
+msgid "Name"
+msgstr "名称"
+
+msgid "Name / Pfad"
+msgstr "名称 / 路径"
+
+msgid "Name kopieren"
+msgstr "复制名称"
+
+msgid "Name oder ID suchen …"
+msgstr "按名称或 ID 搜索…"
+
+msgid "Name oder ID …"
+msgstr "名称或 ID…"
+
+msgid "Name und veröffentlichte Adresse gelten sofort. Bind-Adresse und Verzeichnisse werden beim nächsten Start aktiv."
+msgstr "名称和公布地址立即生效。绑定地址和目录在重启后生效。"
+
+msgid "Netzwerkzugriff"
+msgstr "网络访问"
+
+msgid "Neu suchen ↻"
+msgstr "重新扫描 ↻"
+
+msgid "Neuanlage vor Veröffentlichung unterbrochen. Eine vorhandene Datei bleibt unverändert und kann ausdrücklich erneut hinzugefügt werden."
+msgstr "创建操作在发布前中断。已有文件保持不变，可重新手动添加。"
+
+msgid "Neue Datei anlegen"
+msgstr "创建新文件"
+
+msgid "Neue Dateivolumes liegen direkt in diesem Ordner. Neustart erforderlich."
+msgstr "新文件卷将直接存放在此目录。需要重启。"
+
+msgid "Neue Gesamtgröße"
+msgstr "新总容量"
+
+msgid "Neue Größe"
+msgstr "新大小"
+
+msgid "Neue Logdatei"
+msgstr "新建日志文件"
+
+msgid "Neue Volume-Größe"
+msgstr "新卷大小"
+
+msgid "Neuer Name"
+msgstr "新名称"
+
+msgid "Neues Passwort"
+msgstr "新密码"
+
+msgid "Neues Passwort für „{0}“."
+msgstr "为“{0}”设置新密码。"
+
+msgid "Nicht unterstützte Plugin-API."
+msgstr "不支持此插件 API。"
+
+msgid "Nichtkanonisches Varint"
+msgstr "变长整数格式不规范"
+
+msgid "Noch kein Snapshot"
+msgstr "暂无快照"
+
+msgid "Noch keine Benutzer freigegeben."
+msgstr "尚未授权任何用户。"
+
+msgid "Noch keine Statistiken"
+msgstr "暂无统计数据"
+
+msgid "Noch keine geretteten Datenträger vorgemerkt."
+msgstr "尚未标记已恢复的设备。"
+
+msgid "Noch nicht festlegen"
+msgstr "稍后设置"
+
+msgid "Node"
+msgstr "节点"
+
+msgid "Node dauerhaft ausschließen"
+msgstr "永久排除节点"
+
+msgid "Node entfernen"
+msgstr "移除节点"
+
+msgid "Node ersetzen"
+msgstr "替换节点"
+
+msgid "Node für Neustart herunterfahren"
+msgstr "关闭节点以便重启"
+
+msgid "Node hinzufügen"
+msgstr "添加节点"
+
+msgid "Node leeren"
+msgstr "清空节点"
+
+msgid "Node wird kooperativ geleert."
+msgstr "正在清空节点。"
+
+msgid "Node wurde aus dem Cluster ausgeschlossen."
+msgstr "节点已从集群中排除。"
+
+msgid "Node-ID"
+msgstr "节点 ID"
+
+msgid "Nodes"
+msgstr "节点"
+
+msgid "Nodes & Volumes"
+msgstr "节点与存储卷"
+
+msgid "Nodes und ihre Volumes"
+msgstr "节点及其存储卷"
+
+msgid "Nur Anhängen"
+msgstr "仅追加"
+
+msgid "Nur Chiffretext"
+msgstr "仅密文"
+
+msgid "Nur Chiffretext (Backup)"
+msgstr "仅密文（备份）"
+
+msgid "Nur Nicht-Admins aus der ACL dieses Buckets ohne anderen gültigen Bucket werden gelöscht. Administratoren bleiben erhalten."
+msgstr "仅删除此桶访问控制列表中没有其他有效桶的非管理员用户。保留管理员。"
+
+msgid "Nur bei Neuanlage; vorhandene Admin-Volumes wachsen nach Bedarf."
+msgstr "仅适用于新建卷。已有管理卷按需扩容。"
+
+msgid "Nur ungemountete, nicht beanspruchte Devices und LVM-Volumes werden angeboten."
+msgstr "仅列出未挂载且未被占用的设备和 LVM 卷。"
+
+msgid "Nutzbar"
+msgstr "可用"
+
+msgid "Nutzbar für neue Daten"
+msgstr "可用于新数据"
+
+msgid "Nutzbarkeit noch unbekannt"
+msgstr "可用空间未知"
+
+msgid "Nutzbarkeit wird ermittelt"
+msgstr "正在检查可用空间"
+
+msgid "Objekt wurde inzwischen geändert. Bitte erneut öffnen."
+msgstr "对象已更改。请重新打开。"
+
+msgid "Objekt-ACL"
+msgstr "对象访问控制列表"
+
+msgid "Objekte bleiben lesbar. Schreibzugriffe werden gesperrt."
+msgstr "对象仍可读取，将禁止写入。"
+
+msgid "Objekte clientseitig verschlüsseln"
+msgstr "在客户端加密对象"
+
+msgid "Objekte und Retry-Daten auf geeignete lokale Volumes übertragen."
+msgstr "将对象和重试数据转移到合适的本地卷。"
+
+msgid "Objektschlüssel"
+msgstr "对象键"
+
+msgid "Objektschlüssel suchen …"
+msgstr "搜索对象键…"
+
+msgid "Ohne Auswahl wird das Format beim ersten Client-Zugriff festgelegt."
+msgstr "如未选择，首次客户端访问时将确定格式。"
+
+msgid "Ohne sicheren Zielplatz wartet der Drain. Die ursprüngliche Datei bzw. das Blockdevice wird nicht gelöscht."
+msgstr "清空操作会等待安全的目标空间。原文件或块设备将保留。"
+
+msgid "Online"
+msgstr "在线"
+
+msgid "Operations-ID bereits aktiv"
+msgstr "操作 ID 已被占用"
+
+msgid "Optionales http://host:port für zukünftige Peer-Kontakte."
+msgstr "可选的 http://host:port，用于后续对等连接。"
+
+msgid "PERSISTENT BY DESIGN"
+msgstr "持久化存储"
+
+msgid "PG anlegen"
+msgstr "创建放置组"
+
+msgid "PG-Listen fortsetzen"
+msgstr "继续处理放置组列表"
+
+msgid "PG-Listen werden geladen …"
+msgstr "正在加载放置组列表…"
+
+msgid "PG-Minimum übernehmen"
+msgstr "采用放置组最小值"
+
+msgid "PG-Umstellung wurde vorgemerkt."
+msgstr "放置组变更已排队。"
+
+msgid "PLACEMENT GROUPS"
+msgstr "放置组"
+
+msgid "Passwort"
+msgstr "密码"
+
+msgid "Passwort für „{0}“ wurde geändert."
+msgstr "已更改“{0}”的密码。"
+
+msgid "Passwort geändert. Bitte mit dem neuen Passwort anmelden."
+msgstr "密码已更改。请使用新密码登录。"
+
+msgid "Passwort speichern"
+msgstr "保存密码"
+
+msgid "Passwort ändern"
+msgstr "更改密码"
+
+msgid "Payload herunterladen"
+msgstr "下载数据"
+
+msgid "Peers"
+msgstr "对等节点"
+
+msgid "Pfad / Device"
+msgstr "路径 / 设备"
+
+msgid "Physisch"
+msgstr "物理"
+
+msgid "Physisch belegt"
+msgstr "物理占用"
+
+msgid "Physische Belegung"
+msgstr "物理占用"
+
+msgid "Physische Belegung noch unbekannt"
+msgstr "物理占用未知"
+
+msgid "Physische Bytes"
+msgstr "物理字节"
+
+msgid "Physischer Speicher einschließlich Metadaten und Betriebsreserve."
+msgstr "物理存储包括元数据和运行预留空间。"
+
+msgid "Physisches Device"
+msgstr "物理设备"
+
+msgid "Placement Group"
+msgstr "放置组"
+
+msgid "Placement Group für neue Buckets"
+msgstr "新桶的放置组"
+
+msgid "Placement Group gespeichert."
+msgstr "已保存放置组。"
+
+msgid "Placement Groups"
+msgstr "放置组"
+
+msgid "Placement Groups durchsuchen"
+msgstr "查找放置组"
+
+msgid "Placement Groups suchen …"
+msgstr "查找放置组…"
+
+msgid "Placement-Statistik des Buckets noch nicht verfügbar"
+msgstr "存储桶放置统计尚不可用"
+
+msgid "Placement-Statistik noch nicht verfügbar"
+msgstr "放置统计尚不可用"
+
+msgid "Platzierung"
+msgstr "放置方式"
+
+msgid "Plugin-CSS benötigt den Prefix"
+msgstr "插件 CSS 需要前缀"
+
+msgid "Plugin-CSS unterstützt nur prefixed Regeln, @media und @supports."
+msgstr "插件 CSS 仅支持带前缀的规则、@media 和 @supports。"
+
+msgid "Primäre Placement-Statistik nicht verfügbar"
+msgstr "主副本放置统计不可用"
+
+msgid "Privat"
+msgstr "私有"
+
+msgid "Protokoll {0}"
+msgstr "协议 {0}"
+
+msgid "Protokollfehler: {0}"
+msgstr "协议错误： {0}"
+
+msgid "Prozessgebunden · flüchtiger Speicher"
+msgstr "仅在进程运行时有效 · 易失性存储"
+
+msgid "RAM unterstützt derzeit nur eine Kopie mit Platzierung nach Anzahl."
+msgstr "内存目前仅支持按数量放置单个副本。"
+
+msgid "RAM-Inhalte bleiben nur erhalten, solange eine Replik lebt."
+msgstr "至少有一个副本在线时才能保留内存数据。"
+
+msgid "RAM-Inhalte gehen beim Prozessende verloren. Die Größenwahl richtet sich nach verfügbarem RAM und einem gegebenenfalls konfigurierten RAM-Budget."
+msgstr "进程结束时内存数据将丢失。大小取决于可用内存和配置的内存限额。"
+
+msgid "RAM-Volume"
+msgstr "内存卷"
+
+msgid "READY TO GROW"
+msgstr "灵活扩容"
+
+msgid "Rack"
+msgstr "机架"
+
+msgid "Read-Cache"
+msgstr "读缓存"
+
+msgid "Read-Cache-Budget"
+msgstr "读缓存限额"
+
+msgid "Read-Caches sind noch nicht aktiv. Bestehende Einstellungen bleiben erhalten."
+msgstr "读缓存尚未启用。保留现有设置。"
+
+msgid "Rebuild"
+msgstr "重建"
+
+msgid "Rebuild läuft"
+msgstr "正在重建"
+
+msgid "Relative Pfade beziehen sich auf den Config-Ordner. Neustart erforderlich."
+msgstr "相对路径以配置目录为起点。需要重启。"
+
+msgid "Rescan beim Wiederanlauf abgeschlossen"
+msgstr "重启后已完成重新扫描"
+
+msgid "Reserve"
+msgstr "预留"
+
+msgid "Rolle"
+msgstr "角色"
+
+msgid "Rolle für {0}"
+msgstr "{0} 的角色"
+
+msgid "Rolle für „{0}“ geändert."
+msgstr "已更改“{0}”的角色。"
+
+msgid "S3-Schlüssel"
+msgstr "S3 密钥"
+
+msgid "S3-Zugangsschlüssel"
+msgstr "S3 访问密钥"
+
+msgid "STORAGE OVERVIEW"
+msgstr "存储概览"
+
+msgid "STORAGE VOLUME"
+msgstr "存储卷"
+
+msgid "STORAGE, UNDER YOUR CONTROL"
+msgstr "掌控你的存储"
+
+msgid "STQR"
+msgstr "STQR"
+
+msgid "STQR STORAGE"
+msgstr "STQR 存储"
+
+msgid "STQR STORAGE ENGINE"
+msgstr "STQR 存储引擎"
+
+msgid "STQR Startseite"
+msgstr "STQR 首页"
+
+msgid "STQR · Storage console"
+msgstr "STQR · 存储控制台"
+
+msgid "STQR-Fehler {0}"
+msgstr "STQR 错误 {0}"
+
+msgid "SYSTEM"
+msgstr "系统"
+
+msgid "Schließen"
+msgstr "关闭"
+
+msgid "Schlüssel"
+msgstr "键"
+
+msgid "Schlüssel anlegen"
+msgstr "创建密钥"
+
+msgid "Schlüsselabfrage abgebrochen."
+msgstr "已取消密钥请求。"
+
+msgid "Schreibdurchsatz"
+msgstr "写入吞吐量"
+
+msgid "Schreiben"
+msgstr "写入"
+
+msgid "Schreibgeschützt"
+msgstr "只读"
+
+msgid "Schreibzugriffe sperren"
+msgstr "禁止写入"
+
+msgid "Schreibzugriffe werden wieder freigegeben."
+msgstr "将重新允许写入。"
+
+msgid "Schutz"
+msgstr "保护"
+
+msgid "Secret Key"
+msgstr "私密密钥"
+
+msgid "Secret jetzt kopieren. Nach dem Schließen wird es nicht erneut angezeigt."
+msgstr "请立即复制私密密钥。关闭后将无法再次查看。"
+
+msgid "Sendequeue nicht verfügbar (WOULD_BLOCK)"
+msgstr "发送队列不可用 (WOULD_BLOCK)"
+
+msgid "Sendequeue voll (WOULD_BLOCK)"
+msgstr "发送队列已满 (WOULD_BLOCK)"
+
+msgid "Shutdown-Auftrag vor Speicherung unterbrochen"
+msgstr "关机请求在保存前中断"
+
+msgid "Single-node"
+msgstr "单节点"
+
+msgid "Sitzung beendet."
+msgstr "会话已结束。"
+
+msgid "Socket"
+msgstr "套接字"
+
+msgid "Soll „{0}“ wirklich gelöscht werden?"
+msgstr "确定删除“{0}”吗？"
+
+msgid "Speicher"
+msgstr "存储"
+
+msgid "Speicher hinzufügen"
+msgstr "添加存储"
+
+msgid "Speicher und Zustand im Überblick."
+msgstr "存储和运行状态概览。"
+
+msgid "Speicher wird vorbereitet"
+msgstr "正在准备存储"
+
+msgid "Speicher, Kontingente und Zugriffsrechte für jeden Bucket."
+msgstr "管理各桶的存储、配额和访问权限。"
+
+msgid "Speicherbudget"
+msgstr "存储限额"
+
+msgid "Speicherbudget (K/M/G/T/P)"
+msgstr "存储限额 (K/M/G/T/P)"
+
+msgid "Speicherbudget für „{0}“ gespeichert."
+msgstr "已保存“{0}”的存储限额。"
+
+msgid "Speicherklasse"
+msgstr "存储类别"
+
+msgid "Speichern"
+msgstr "保存"
+
+msgid "Speicherzugriffe · einschließlich RAM/mmap, Metadaten und Migration · kein Datenträger-I/O"
+msgstr "存储访问 · 包括 RAM/mmap、元数据和迁移 · 不等同于磁盘 I/O"
+
+msgid "Speicherzugriffe · inkl. RAM/mmap"
+msgstr "存储访问 · 含 RAM/mmap"
+
+msgid "Speicherübersicht"
+msgstr "存储概览"
+
+msgid "Spezialdatei"
+msgstr "特殊文件"
+
+msgid "Sprache"
+msgstr "语言"
+
+msgid "Standard"
+msgstr "默认"
+
+msgid "Statistik aktualisiert."
+msgstr "统计数据已刷新。"
+
+msgid "Statistik eines zuständigen Volumes nicht verfügbar"
+msgstr "所属存储卷的统计不可用"
+
+msgid "Statistiken veraltet"
+msgstr "统计数据已过期"
+
+msgid "Statistikpuffer voll"
+msgstr "统计缓冲区已满"
+
+msgid "Statistikquelle stimmt nicht"
+msgstr "统计数据源不匹配"
+
+msgid "Status"
+msgstr "状态"
+
+msgid "Storage"
+msgstr "存储"
+
+msgid "Storage console"
+msgstr "存储控制台"
+
+msgid "Suche nach Objektschlüsseln; die Metadaten werden seitenweise im Client gelesen."
+msgstr "搜索对象键。客户端逐页读取元数据。"
+
+msgid "Suchen …"
+msgstr "搜索…"
+
+msgid "Symbolischer Link"
+msgstr "符号链接"
+
+msgid "Synchronisieren"
+msgstr "同步"
+
+msgid "System-Bucket-Platzierung"
+msgstr "系统桶放置"
+
+msgid "Teilweise inkompatibel"
+msgstr "部分不兼容"
+
+msgid "Temporären Bucket anlegen"
+msgstr "创建临时桶"
+
+msgid "Temporären Bucket benennen"
+msgstr "命名临时桶"
+
+msgid "Text anhängen"
+msgstr "追加文本"
+
+msgid "Trotzdem schließen"
+msgstr "仍然关闭"
+
+msgid "Typische Objektgröße"
+msgstr "典型对象大小"
+
+msgid "URI einer Cluster-Node"
+msgstr "集群节点 URI"
+
+msgid "USER MANAGEMENT"
+msgstr "用户管理"
+
+msgid "Umbenennen"
+msgstr "重命名"
+
+msgid "Umstellung · {0} Bucket(s) ausstehend · Ziel v{1}"
+msgstr "切换中 · 待处理桶数：{0} · 目标版本 {1}"
+
+msgid "Unbegrenzt"
+msgstr "无限制"
+
+msgid "Unbekannt"
+msgstr "未知"
+
+msgid "Unbekannte STQR-Version"
+msgstr "未知 STQR 版本"
+
+msgid "Unbekannter Policy-Wert: {0}"
+msgstr "未知的策略值： {0}"
+
+msgid "Unbekanntes Statistik-Schema"
+msgstr "未知统计格式"
+
+msgid "Unerwartete Daten am Nachrichtenende"
+msgstr "消息末尾存在意外数据"
+
+msgid "Unerwarteter Nachrichtentyp"
+msgstr "意外的消息类型"
+
+msgid "Ungemountetes Blockdevice oder Dateiname in VOLUMES_DIR"
+msgstr "未挂载的块设备或 VOLUMES_DIR 中的文件名"
+
+msgid "Ungültige Antwort der Node."
+msgstr "节点响应无效。"
+
+msgid "Ungültige Blockdevice-Metadaten."
+msgstr "块设备元数据无效。"
+
+msgid "Ungültige Bucket-Folgeseite."
+msgstr "后续桶页面无效。"
+
+msgid "Ungültige Challenge der Zielnode."
+msgstr "目标节点的身份验证质询无效。"
+
+msgid "Ungültige Dateisystem-Metadaten."
+msgstr "文件系统元数据无效。"
+
+msgid "Ungültige ID"
+msgstr "ID 无效"
+
+msgid "Ungültige ID."
+msgstr "ID 无效。"
+
+msgid "Ungültige Objekt-ID."
+msgstr "对象 ID 无效。"
+
+msgid "Ungültige PG-Folgeseite."
+msgstr "放置组后续页面无效。"
+
+msgid "Ungültige S3-Metadaten."
+msgstr "S3 元数据无效。"
+
+msgid "Ungültige Wachstumsgrenzen. Bitte erneut prüfen."
+msgstr "扩容限制无效。请重新检查。"
+
+msgid "Ungültiger Bucket-Schlüssel."
+msgstr "桶密钥无效。"
+
+msgid "Ungültiger Folgecursor."
+msgstr "后续游标无效。"
+
+msgid "Ungültiger Migrationsschlüssel."
+msgstr "迁移密钥无效。"
+
+msgid "Ungültiger Plugin-Initializer."
+msgstr "插件初始化程序无效。"
+
+msgid "Ungültiger Zielcluster oder eigene Cluster-ID."
+msgstr "目标集群无效或集群 ID 相同。"
+
+msgid "Ungültiger fs-log-Dateiname."
+msgstr "fs-log 文件名无效。"
+
+msgid "Ungültiger gespeicherter Migrationszustand."
+msgstr "保存的迁移状态无效。"
+
+msgid "Ungültiges Bool"
+msgstr "布尔值无效"
+
+msgid "Ungültiges Kompatibilitätsprofil der Zielnode."
+msgstr "目标节点兼容性配置无效。"
+
+msgid "Ungültiges Statistikfragment"
+msgstr "统计数据片段无效"
+
+msgid "Unverändert freigeben"
+msgstr "原样释放"
+
+msgid "Unvollständige STQR-Nachricht"
+msgstr "STQR 消息不完整"
+
+msgid "Unvollständiges Quellobjekt {0}"
+msgstr "源对象不完整 {0}"
+
+msgid "User"
+msgstr "用户"
+
+msgid "User anlegen"
+msgstr "创建用户"
+
+msgid "User anlegen & weiter"
+msgstr "创建用户并继续"
+
+msgid "User löschen"
+msgstr "删除用户"
+
+msgid "User löschen, wenn dies sein letzter Bucket ist"
+msgstr "若这是用户的最后一个桶，则删除该用户"
+
+msgid "User „{0}“ konnte nicht gelöscht werden: {1}"
+msgstr "无法删除用户“{0}”：{1}"
+
+msgid "User „{0}“ wurde angelegt."
+msgstr "已创建用户“{0}”。"
+
+msgid "User „{0}“ wurde gelöscht."
+msgstr "已删除用户“{0}”。"
+
+msgid "VOLUME DETAILS"
+msgstr "存储卷详情"
+
+msgid "VOLUME MANAGEMENT"
+msgstr "存储卷管理"
+
+msgid "Varint overflow"
+msgstr "变长整数溢出"
+
+msgid "Veraltetes Protokoll"
+msgstr "协议过旧"
+
+msgid "Verbinde …"
+msgstr "正在连接…"
+
+msgid "Verbindung beendet. Bitte mit dem neuen Passwort erneut anmelden; bei unklarem Ausgang das bisherige Passwort versuchen."
+msgstr "已断开连接。请用新密码登录。如结果不明，请尝试原密码。"
+
+msgid "Verbindung unterbrochen. Ausgang unklar; Operations-ID: {0}"
+msgstr "连接中断，结果未知。操作 ID：{0}"
+
+msgid "Verbindung wird wiederhergestellt"
+msgstr "正在重新连接"
+
+msgid "Verdoppeln"
+msgstr "翻倍"
+
+msgid "Verfügbaren Platz neu prüfen"
+msgstr "重新检查可用空间"
+
+msgid "Verfügbarer Platz wird ermittelt …"
+msgstr "正在检查可用空间…"
+
+msgid "Verfügbarer Speicher wird ermittelt …"
+msgstr "正在检查可用存储…"
+
+msgid "Verfügbares Blockdevice"
+msgstr "可用块设备"
+
+msgid "Vergrößern"
+msgstr "扩容"
+
+msgid "Vergrößerung beim Wiederanlauf rekonstruiert"
+msgstr "重启后已恢复扩容操作"
+
+msgid "Vergrößerung unterbrochen; aktuelle Kapazität prüfen und erneut anfordern"
+msgstr "扩容中断。请检查当前容量并重试。"
+
+msgid "Verifikation fehlgeschlagen: {0}"
+msgstr "验证失败： {0}"
+
+msgid "Verkleinern wird vom Blockdevice-Format nicht unterstützt."
+msgstr "块设备格式不支持缩容。"
+
+msgid "Verschlüsseln"
+msgstr "加密"
+
+msgid "Verschlüsselt"
+msgstr "已加密"
+
+msgid "Verschlüsselten Bucket anlegen"
+msgstr "创建加密桶"
+
+msgid "Verschlüsselung fortsetzen"
+msgstr "继续加密"
+
+msgid "Verschlüsselung läuft"
+msgstr "正在加密"
+
+msgid "Version inkompatibel"
+msgstr "版本不兼容"
+
+msgid "Verzeichnis wurde gelöscht."
+msgstr "目录已删除。"
+
+msgid "Verzeichnis überschreitet das Leselimit von 64 MiB."
+msgstr "目录超过 64 MiB 的读取限制。"
+
+msgid "Veröffentlichte Adresse"
+msgstr "公布地址"
+
+msgid "Volle vorhandene Größe · nicht einstellbar"
+msgstr "使用设备全部容量 · 不可调整"
+
+msgid "Volume auswählen …"
+msgstr "选择存储卷…"
+
+msgid "Volume endgültig löschen"
+msgstr "永久删除存储卷"
+
+msgid "Volume erstellen"
+msgstr "创建存储卷"
+
+msgid "Volume freigeben und aus der Konfiguration entfernen."
+msgstr "释放存储卷并从配置中移除。"
+
+msgid "Volume für Placement freigegeben."
+msgstr "存储卷可用于数据放置。"
+
+msgid "Volume für die Wiederherstellung vorgemerkt. Weitere zugehörige Datenträger hinzufügen."
+msgstr "已将存储卷标记为待恢复。请添加其他相关设备。"
+
+msgid "Volume hinzufügen"
+msgstr "添加存储卷"
+
+msgid "Volume ist angelegt und wartet auf die PG-Listen. Erneut speichern setzt den Vorgang fort: {0}"
+msgstr "卷已创建，正在等待放置组列表。再次保存以继续： {0}"
+
+msgid "Volume konnte nicht vergrößert werden."
+msgstr "无法扩容存储卷。"
+
+msgid "Volume löschen"
+msgstr "删除存储卷"
+
+msgid "Volume nicht mehr eingebunden"
+msgstr "存储卷已卸载"
+
+msgid "Volume sicher entfernen"
+msgstr "安全移除存储卷"
+
+msgid "Volume umbenennen"
+msgstr "重命名存储卷"
+
+msgid "Volume vergrößern"
+msgstr "扩容存储卷"
+
+msgid "Volume vergrößert; Ansicht bitte aktualisieren: {0}"
+msgstr "存储卷已扩容。请刷新视图： {0}"
+
+msgid "Volume „{0}“ wurde hinzugefügt."
+msgstr "已添加存储卷“{0}”。"
+
+msgid "Volume-Aktivierung beim Wiederanlauf rekonstruiert"
+msgstr "重启后已恢复存储卷激活操作"
+
+msgid "Volume-Größe"
+msgstr "存储卷大小"
+
+msgid "Volume-Größe neu eingelesen."
+msgstr "已重新检测存储卷大小。"
+
+msgid "Volume-ID"
+msgstr "存储卷 ID"
+
+msgid "Volume-Name"
+msgstr "存储卷名称"
+
+msgid "Volume-Quelle"
+msgstr "存储卷来源"
+
+msgid "Volume-Verzeichnis"
+msgstr "卷目录"
+
+msgid "Volumes"
+msgstr "存储卷"
+
+msgid "Volumes durchsuchen"
+msgstr "搜索存储卷"
+
+msgid "Volumes durchsuchen …"
+msgstr "搜索存储卷…"
+
+msgid "Volumes suchen …"
+msgstr "搜索存储卷…"
+
+msgid "Volumes verwalten. Kapazitäten im Blick behalten."
+msgstr "管理存储卷，随时了解容量。"
+
+msgid "Volumes {0}"
+msgstr "{0}存储卷"
+
+msgid "Vorbereitung"
+msgstr "准备中"
+
+msgid "Vorbereitung läuft …"
+msgstr "正在准备…"
+
+msgid "Vorschau auf 256 KiB begrenzt."
+msgstr "预览上限为 256 KiB。"
+
+msgid "Vorübergehend herunterfahren"
+msgstr "临时关机"
+
+msgid "WIEDERHERSTELLUNG"
+msgstr "恢复"
+
+msgid "WORKSPACE"
+msgstr "工作区"
+
+msgid "Warte auf Statistikdaten"
+msgstr "等待统计数据"
+
+msgid "Warte auf ersten Snapshot …"
+msgstr "正在等待首个快照…"
+
+msgid "Wartung"
+msgstr "维护"
+
+msgid "Wartungs-Shutdown wurde angefordert."
+msgstr "已请求停机维护。"
+
+msgid "Wartungsauftrag vor Speicherung unterbrochen"
+msgstr "维护请求在保存前中断"
+
+msgid "Weiter"
+msgstr "继续"
+
+msgid "Weitere Benutzer suchen"
+msgstr "查找更多用户"
+
+msgid "Weitere Einträge konnten nicht geladen werden."
+msgstr "无法加载更多条目。"
+
+msgid "Wenn die Node nicht zurückkommt, ihre Datenträger aber gerettet werden können. Die alte Node muss dauerhaft gestoppt oder vom Netz getrennt sein. Binde ihre Volumes anschließend auf einer anderen Node ein; betroffene Datenbereiche warten bis zur Übernahme."
+msgstr "适用于节点无法恢复但设备可用的情况。旧节点必须永久停机或断网。请将其卷挂载到其他节点。受影响范围将等待接管。"
+
+msgid "Wenn weder die Node noch ihre Daten wiederhergestellt werden können. Entfernt die Node dauerhaft aus dem Cluster. Ausschließlich dort vorhandene Daten gehen verloren. Die alte Node muss gestoppt oder vom Netz getrennt sein."
+msgstr "适用于节点及数据均无法恢复的情况。将永久移除节点，仅存于该节点的数据将丢失。旧节点必须停机或断网。"
+
+msgid "Wer Zugriff hat, bestimmst du."
+msgstr "由你决定谁可以访问。"
+
+msgid "Whitelist"
+msgstr "允许列表"
+
+msgid "Whitelist (zulassen)"
+msgstr "允许列表（包含）"
+
+msgid "Widerrufen"
+msgstr "撤销"
+
+msgid "Widersprüchliche Statistikfragmente"
+msgstr "统计数据片段冲突"
+
+msgid "Widersprüchliches Statistikfragment"
+msgstr "统计数据片段冲突"
+
+msgid "Wiederanlauf nach Cluster-Shutdown"
+msgstr "集群关机后重启"
+
+msgid "Wiederanlauf nach Wartungs-Shutdown"
+msgstr "维护停机后重启"
+
+msgid "Wiederherstellung oder Wartung ist noch ausstehend."
+msgstr "仍有待处理的恢复或维护操作。"
+
+msgid "Willkommen zurück."
+msgstr "欢迎回来。"
+
+msgid "Wird beendet"
+msgstr "正在停止"
+
+msgid "Wird direkt im Volume-Verzeichnis angelegt. Bestehende Dateien werden nicht automatisch vergrößert."
+msgstr "直接在卷目录中创建。已有文件不会自动扩容。"
+
+msgid "Wird geleert"
+msgstr "正在清空"
+
+msgid "Wird gelöscht"
+msgstr "正在删除"
+
+msgid "Wird umgestellt · PG v"
+msgstr "正在切换 · 放置组版本"
+
+msgid "Wird vergrößert …"
+msgstr "正在扩容…"
+
+msgid "Workspace"
+msgstr "工作区"
+
+msgid "Wähle die vorhandenen Datenträger der ersetzten Node aus. Zusammengehörige Volumes müssen gemeinsam übernommen werden."
+msgstr "请选择被替换节点的现有设备。相关存储卷必须一起接管。"
+
+msgid "ZUGANGSDATEN"
+msgstr "登录凭据"
+
+msgid "Zielcluster ist noch nicht bereit für den Beitritt."
+msgstr "目标集群尚未准备好接纳新节点。"
+
+msgid "Zielcluster ist noch nicht bereit."
+msgstr "目标集群尚未就绪。"
+
+msgid "Zielnode hat die Challenge verweigert."
+msgstr "目标节点拒绝了身份验证质询。"
+
+msgid "Zielnode ist nicht erreichbar."
+msgstr "无法连接目标节点。"
+
+msgid "Zielnode unterstützt den Dashboard-Beitritt nicht."
+msgstr "目标节点不支持通过控制台加入集群。"
+
+msgid "Zone"
+msgstr "区域"
+
+msgid "Zu große STQR-Länge"
+msgstr "STQR 长度过大"
+
+msgid "Zu viele Benutzer für die Statistik"
+msgstr "统计用户数过多"
+
+msgid "Zu viele Statistikquellen"
+msgstr "统计数据源过多"
+
+msgid "Zugewiesene Placement Group fehlt."
+msgstr "指定的放置组不存在。"
+
+msgid "Zugriff"
+msgstr "访问"
+
+msgid "Zugriff auf das Dashboard verweigert."
+msgstr "无法访问控制台。"
+
+msgid "Zugriff für {0}"
+msgstr "{0} 的访问权限"
+
+msgid "Zugriff für {0} entfernen"
+msgstr "移除 {0} 的访问权限"
+
+msgid "Zugriffsrechte"
+msgstr "访问权限"
+
+msgid "Zusicherung unterdeckt · {0} Reserve fehlt"
+msgstr "保障空间不足 · 缺少 {0}"
+
+msgid "Zustand"
+msgstr "状态"
+
+msgid "Zusätzlich"
+msgstr "新增"
+
+msgid "Zusätzlichen Device-Platz übernehmen"
+msgstr "使用设备新增空间"
+
+msgid "Zusätzlicher Platz des bereits vergrößerten Devices wird vollständig ins Volume übernommen. Die LV- oder Partitionsgröße selbst wird nicht verändert."
+msgstr "设备新增空间将全部加入存储卷。逻辑卷或分区大小保持不变。"
+
+msgid "Zyklus im Dateisystem-Index."
+msgstr "文件系统索引中存在循环。"
+
+msgid "Zyklus im Verzeichnisbaum."
+msgstr "目录树中存在循环。"
+
+msgid "auf deinen Speicher."
+msgstr "一目了然。"
+
+msgid "aufklappen"
+msgstr "展开"
+
+msgid "bereits genutzt"
+msgstr "已用"
+
+msgid "diese Node"
+msgstr "此节点"
+
+msgid "einklappen"
+msgstr "折叠"
+
+msgid "geschützt"
+msgstr "已保护"
+
+msgid "gesperrt"
+msgstr "已锁定"
+
+msgid "insgesamt gelesen"
+msgstr "累计读取"
+
+msgid "insgesamt geschrieben"
+msgstr "累计写入"
+
+msgid "logisch"
+msgstr "逻辑"
+
+msgid "nutzbar"
+msgstr "可用"
+
+msgid "physisch geschützt"
+msgstr "物理预留"
+
+msgid "seit Node-Start"
+msgstr "自节点启动以来"
+
+msgid "unbekannt"
+msgstr "未知"
+
+msgid "varint overflow"
+msgstr "变长整数溢出"
+
+msgid "verfügbar"
+msgstr "可用"
+
+msgid "von"
+msgstr "/"
+
+msgid "von {0}"
+msgstr "/ {0}"
+
+msgid "z. B. storage-01"
+msgstr "例如 storage-01"
+
+msgid "{0} Bereich(e) nicht verfügbar"
+msgstr "{0} 个范围不可用"
+
+msgid "{0} Bucket(s): Replikaziel nicht erfüllt · {1} Kopie(n) fehlen"
+msgstr "未达到副本目标的桶：{0} · 缺少的副本数：{1}"
+
+msgid "{0} Bytes"
+msgstr "{0} 字节"
+
+msgid "{0} Bytes Kontingent"
+msgstr "配额 {0} 字节"
+
+msgid "{0} Bytes belegt"
+msgstr "已用 {0} 字节"
+
+msgid "{0} Fehler/s"
+msgstr "{0} 次错误/秒"
+
+msgid "{0} Kopie"
+msgstr "{0} 个副本"
+
+msgid "{0} Kopien"
+msgstr "{0} 个副本"
+
+msgid "{0} NODE"
+msgstr "{0} 个节点"
+
+msgid "{0} NODES"
+msgstr "{0} 个节点"
+
+msgid "{0} Nodes"
+msgstr "{0} 个节点"
+
+msgid "{0} Prozent"
+msgstr "百分之{0}"
+
+msgid "{0} User"
+msgstr "用户数：{0}"
+
+msgid "{0} VOLUMES"
+msgstr "{0} 个卷"
+
+msgid "{0} aktiv{1}"
+msgstr "{0} 个活动中{1}"
+
+msgid "{0} auf {1} vergrößert"
+msgstr "已将 {0} 扩容至 {1}"
+
+msgid "{0} frei · {1}"
+msgstr "空闲 {0} · {1}"
+
+msgid "{0} frei{1}{2}"
+msgstr "可用 {0}{1}{2}"
+
+msgid "{0} garantiert{1}"
+msgstr "保障 {0}{1}"
+
+msgid "{0} geladen"
+msgstr "已加载 {0}"
+
+msgid "{0} von {1} geladen"
+msgstr "已加载 {0} / {1}"
+
+msgid "{0} von {1} physisch belegt; {2} frei; {3}"
+msgstr "物理占用 {0} / {1}，空闲 {2}，{3}"
+
+msgid "{0} · Präfix {1}-"
+msgstr "{0} · 前缀 {1}-"
+
+msgid "{0} · letztes abgeschlossenes Messintervall, darunter ø mit einer Woche Halbwertszeit"
+msgstr "{0} · 上个完整统计周期，下方为半衰期一周的平均值"
+
+msgid "{0}/{1} Kopien · {2} Bereich(e) unvollständig · {3} Kopie(n) fehlen"
+msgstr "{0}/{1} 个副本 · {2} 个范围不完整 · 缺少 {3} 个副本"
+
+msgid "· 0 bis"
+msgstr "· 0 至"
+
+msgid "· Budgetgrenze:"
+msgstr "· 限额："
+
+msgid "· Umstellung läuft"
+msgstr "· 切换中"
+
+msgid "· Volume ausgefallen"
+msgstr "· 存储卷故障"
+
+msgid "· bereits eingebunden"
+msgstr "· 已挂载"
+
+msgid "· logische Belegung nicht verfügbar"
+msgstr "· 逻辑占用未知"
+
+msgid "· vorgemerkt"
+msgstr "· 已排队"
+
+msgid "· {0} im Drain"
+msgstr "· 正在清空 {0}"
+
+msgid "Ältere Lower-Dateireferenzen benötigen einen aktuellen Dateisystem-Client."
+msgstr "旧版下层文件引用需要新版文件系统客户端。"
+
+msgid "Änderungen benötigen exklusiven Bucket-Zugriff. Angeschlossene NBD-/Blockdevice-Clients vorher trennen. Größen können nur vergrößert werden."
+msgstr "更改需要独占访问存储桶。请先断开 NBD 和块设备客户端连接。只能扩容。"
+
+msgid "Änderungen speichern"
+msgstr "保存更改"
+
+msgid "Öffentlich lesbar"
+msgstr "公开读取"
+
+msgid "Öffentlicher Schlüssel des Benutzers fehlt."
+msgstr "缺少用户公钥。"
+
+msgid "Öffnen"
+msgstr "打开"
+
+msgid "Übernahme läuft …"
+msgstr "正在接管…"
+
+msgid "Übertragen"
+msgstr "已传输"
+
+msgid "Überträgt die Daten auf andere Nodes und fährt diese Node nach Abschluss herunter. Benötigt genügend freien Zielspeicher; bis dahin wartet die Migration."
+msgstr "将数据迁移至其他节点后关闭此节点。目标空间不足时迁移将等待。"
+
+msgid "„{0}“ behält seine persistenten Daten und Zuständigkeiten. Lokale RAM-Inhalte gehen beim Beenden verloren. Betroffene Anfragen warten, bis die Node wieder gestartet wurde."
+msgstr "“{0}”将保留持久化数据和分配任务。关机时本地内存内容将丢失，相关请求将等待节点重启。"
+
+msgid "„{0}“ durch neue Hardware ersetzen."
+msgstr "使用新硬件替换“{0}”。"
+
+msgid "„{0}“ löschen?"
+msgstr "删除“{0}”？"
+
+msgid "„{0}“ und seine Payload werden gelöscht."
+msgstr "将删除“{0}”及其数据。"
+
+msgid "„{0}“ wird dauerhaft entfernt. Alle verbleibenden Nodes müssen die Änderung bestätigen."
+msgstr "将永久移除“{0}”。所有剩余节点必须确认此更改。"
+
+msgid "„{0}“ wird erst freigegeben, wenn alle benötigten Objekte sicher auf geeigneten Zielvolumes liegen."
+msgstr "所有必要对象安全转移到合适的目标卷后，才会释放“{0}”。"
+
+msgid "„{0}“ übergibt seine Daten an andere Nodes und scheidet danach aus dem Cluster aus."
+msgstr "“{0}”将数据转移到其他节点后退出集群。"
+
+msgid "↻ Größe neu einlesen"
+msgstr "↻ 重新检测大小"
+
+msgid "▤ Datei"
+msgstr "▤ 文件"
+
+msgid "▥ RAM"
+msgstr "▥ 内存"
+
+msgid "▧ Blockdevice"
+msgstr "▧ 块设备"
+
+msgid "＋ Benutzer hinzufügen"
+msgstr "＋ 添加用户"
+
+msgid "＋ Bucket anlegen"
+msgstr "＋ 创建存储桶"
+
+msgid "＋ User anlegen"
+msgstr "＋ 创建用户"
+
+msgid "＋ Volume hinzufügen"
+msgstr "＋ 添加存储卷"

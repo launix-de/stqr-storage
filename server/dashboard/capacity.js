@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+import {gettext} from './i18n.js';
 import {formatBytes,formatNumber} from './numbers.js';
 
 // A missing member report is unknown, not a smaller cluster capacity.
@@ -19,13 +20,13 @@ export function renderCapacitySummary(root,totals,known=true,admissionKnown=true
  if(!root)return;
  const m=capacityModel(totals),q=name=>root.querySelector(`[data-capacity-${name}]`);
  root.classList.toggle('capacity-admission-unknown',!known||!admissionKnown);
- q('available-label').textContent=known&&admissionKnown?'Nutzbar':'Frei (ungeklärt)';
+ q('available-label').textContent=known&&admissionKnown?gettext("Nutzbar"):gettext("Frei (ungeklärt)");
  q('used').textContent=known?formatBytes(m.used):'—';
  q('total').textContent=known?formatBytes(m.capacity):'—';
- q('detail').textContent=known?`${formatBytes(m.free)} frei · ${admissionKnown?formatBytes(m.usable)+' nutzbar':'Nutzbarkeit wird ermittelt'}`:'Warte auf Statistikdaten';
+ q('detail').textContent=known?(gettext("{0} frei · {1}", formatBytes(m.free), admissionKnown?formatBytes(m.usable)+(" " + gettext("nutzbar")):gettext("Nutzbarkeit wird ermittelt"))):gettext("Warte auf Statistikdaten");
  q('percent').textContent=known&&m.capacity>0n?`${formatNumber(m.usedPercent)} %`:'—';
  const meter=q('meter');meter.dataset.capacity=String(m.capacity);meter.dataset.used=String(m.used);meter.dataset.free=String(m.free);
- meter.setAttribute('aria-label',known?`${formatBytes(m.used)} von ${formatBytes(m.capacity)} physisch belegt; ${formatBytes(m.free)} frei; ${admissionKnown?formatBytes(m.usable)+' nutzbar':'Nutzbarkeit noch unbekannt'}`:'Physische Belegung noch unbekannt');
+ meter.setAttribute('aria-label',known?(gettext("{0} von {1} physisch belegt; {2} frei; {3}", formatBytes(m.used), formatBytes(m.capacity), formatBytes(m.free), admissionKnown?formatBytes(m.usable)+(" " + gettext("nutzbar")):gettext("Nutzbarkeit noch unbekannt"))):gettext("Physische Belegung noch unbekannt"));
  meter.classList.toggle('capacity-unknown',!known||m.capacity===0n);
  q('fill').style.width=m.usedPercent+'%';q('reserve').style.width=(admissionKnown?m.reservedPercent:0)+'%';
  for(const [index,tick] of [...root.querySelectorAll('[data-capacity-tick]')].entries())tick.textContent=known?formatBytes(m.ticks[index]):'—';

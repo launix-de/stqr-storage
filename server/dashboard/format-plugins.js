@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+import {gettext} from './i18n.js';
 import { ui, escape, createWindows } from "./plugin-ui.js";
 // This host treats format identifiers as opaque lookup keys. All format logic
 // (including whether an operation is available) belongs to the loaded module.
@@ -25,7 +26,7 @@ export class FormatPlugins {
         signal: this.controller.signal,
       });
     if (!response.ok)
-      throw Error("Format-Plugins konnten nicht geladen werden.");
+      throw Error(gettext("Format-Plugins konnten nicht geladen werden."));
     const { plugins } = await response.json();
     if (generation !== this.generation) return;
     this.entries = new Map(plugins.map((p) => [p.format, p.url]));
@@ -45,15 +46,15 @@ export class FormatPlugins {
   async module(format) {
     if (!this.modules.has(format)) {
       const url = this.entries.get(format);
-      if (!url) throw Error("Format-Plugin ist nicht installiert.");
+      if (!url) throw Error(gettext("Format-Plugin ist nicht installiert."));
       const pending = this.importModule(url).then((plugin) => {
         if (plugin.apiVersion !== 1 || typeof plugin.open !== "function")
-          throw Error("Nicht unterstützte Plugin-API.");
+          throw Error(gettext("Nicht unterstützte Plugin-API."));
         if (
           plugin.initialize !== undefined &&
           typeof plugin.initialize !== "function"
         )
-          throw Error("Ungültiger Plugin-Initializer.");
+          throw Error(gettext("Ungültiger Plugin-Initializer."));
         return plugin;
       });
       this.modules.set(format, pending);
@@ -70,7 +71,7 @@ export class FormatPlugins {
     const plugin = await this.module(bucket.format),
       controller = new AbortController();
     if (generation !== this.generation || parent.aborted)
-      throw new DOMException("Sitzung beendet.", "AbortError");
+      throw new DOMException(gettext("Sitzung beendet."), "AbortError");
     const combined = AbortSignal.any([
       controller.signal,
       parent,
@@ -123,7 +124,7 @@ export class FormatPlugins {
               /[+~]/.test(s) ||
               rule.cssRules?.length
             )
-              throw Error("Plugin-CSS benötigt den Prefix " + scope);
+              throw Error((gettext("Plugin-CSS benötigt den Prefix") + " ") + scope);
           }
         } else if (
           rule.type === CSSRule.MEDIA_RULE ||
@@ -132,7 +133,7 @@ export class FormatPlugins {
           check(rule.cssRules);
         else
           throw Error(
-            "Plugin-CSS unterstützt nur prefixed Regeln, @media und @supports.",
+            gettext("Plugin-CSS unterstützt nur prefixed Regeln, @media und @supports."),
           );
       }
     };
@@ -190,7 +191,7 @@ export class FormatPlugins {
         }).then((client) => {
           if (lifetime.signal.aborted) {
             client.close();
-            throw new DOMException("Fenster geschlossen.", "AbortError");
+            throw new DOMException(gettext("Fenster geschlossen."), "AbortError");
           }
           lifetime.signal.addEventListener("abort", () => client.close(), {
             once: true,

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+const {gettext} = await import(import.meta.url.startsWith('file:') ? '../dashboard/i18n.js' : '/assets/i18n.js');
 // STFS browser with idempotent empty-root bootstrap. All format rules stay here.
 export const apiVersion = 1;
 export const css =
@@ -15,7 +16,7 @@ const compareText = (a, b) => {
   return x.length - y.length;
 };
 const fail = (message) => {
-  throw Error(message ?? "Ungültige Dateisystem-Metadaten.");
+  throw Error(message ?? gettext("Ungültige Dateisystem-Metadaten."));
 };
 class Reader {
   constructor(b) {
@@ -103,7 +104,7 @@ export function decodeNode(raw, cowSix = false) {
   } else if (n.layout === 1 || n.layout === 2) {
     if (n.layout === 2 && version < 7 && !cowSix)
       fail(
-        "Ältere Lower-Dateireferenzen benötigen einen aktuellen Dateisystem-Client.",
+        gettext("Ältere Lower-Dateireferenzen benötigen einen aktuellen Dateisystem-Client."),
       );
     n.lower = n.layout === 2;
     n.depth = r.u8();
@@ -160,7 +161,7 @@ export function decodeNode(raw, cowSix = false) {
     fail();
   if (n.lower)
     fail(
-      "Diese Datei benötigt den schreibgeschützten Basis-Bucket; bitte über den Overlay-Client öffnen.",
+      gettext("Diese Datei benötigt den schreibgeschützten Basis-Bucket; bitte über den Overlay-Client öffnen."),
     );
   return n;
 }
@@ -208,9 +209,9 @@ export function decodeIndex(raw, length, depth) {
       offset: version === 1 ? BigInt(r.u32()) : r.u64(),
     };
     if (version === 2 && r.u64())
-      fail("Historische Lower-Segmente benötigen einen Overlay-Client.");
+      fail(gettext("Historische Lower-Segmente benötigen einen Overlay-Client."));
     if (version === 3 && r.bool())
-      fail("Lower-Segmente benötigen einen Overlay-Client.");
+      fail(gettext("Lower-Segmente benötigen einen Overlay-Client."));
     if (
       !s.length ||
       s.length > length - total ||
@@ -272,7 +273,7 @@ async function loadIntent(client, id, signal) {
   const r = new Reader(raw);
   if (text.decode(r.take(4)) !== "STFT")
     fail(
-      "Dateisystem-Transaktion wurde gerade abgeschlossen; bitte erneut laden.",
+      gettext("Dateisystem-Transaktion wurde gerade abgeschlossen; bitte erneut laden."),
     );
   const version = r.u16(),
     storedState = r.u8(),
@@ -326,7 +327,7 @@ async function snapshot(client, id, signal) {
   const magic = text.decode(head.subarray(0, 4));
   if (magic === "STOR")
     fail(
-      "Dieser Bucket ist ein Overlay und benötigt seinen Basis-Bucket. Bitte über den Overlay-Client öffnen.",
+      gettext("Dieser Bucket ist ein Overlay und benötigt seinen Basis-Bucket. Bitte über den Overlay-Client öffnen."),
     );
   if (magic === "STFL") {
     const r = new Reader(head);
@@ -352,7 +353,7 @@ async function snapshot(client, id, signal) {
 }
 async function objectBytes(client, id, node, signal) {
   const patch = node.view.get(id);
-  if (patch?.remove) fail("Dateisystem-Objekt wurde entfernt.");
+  if (patch?.remove) fail(gettext("Dateisystem-Objekt wurde entfernt."));
   if (patch?.full) return patch.data;
   let data;
   try {
@@ -381,7 +382,7 @@ async function* walk(
   ancestors = new Set(),
 ) {
   signal?.throwIfAborted();
-  if (ancestors.has(id)) fail("Zyklus im Dateisystem-Index.");
+  if (ancestors.has(id)) fail(gettext("Zyklus im Dateisystem-Index."));
   const path = new Set(ancestors);
   path.add(id);
   for (const part of decodeIndex(
@@ -412,21 +413,21 @@ async function* walk(
 async function validate(client, node, signal) {
   const { data } = await client.get(node.id, { signal });
   if (hex(data) !== hex(node.head))
-    throw Error("Datei wurde während des Lesens geändert. Bitte erneut laden.");
+    throw Error(gettext("Datei wurde während des Lesens geändert. Bitte erneut laden."));
   if (node.guard) {
     const { data: guard } = await client.get(node.guard.id, { signal });
     if (hex(guard) !== hex(node.guard.raw))
       throw Error(
-        "Dateisystem-Transaktion hat sich geändert. Bitte erneut laden.",
+        gettext("Dateisystem-Transaktion hat sich geändert. Bitte erneut laden."),
       );
   }
 }
 export async function readFile(client, id, { signal, directory = false } = {}) {
   const node = await snapshot(client, id, signal);
-  if (node.removed) fail("Verzeichnis wurde gelöscht.");
+  if (node.removed) fail(gettext("Verzeichnis wurde gelöscht."));
   if (directory ? node.kind !== 2 : node.kind !== 1) fail();
   if (directory && node.length > 64n * limit)
-    fail("Verzeichnis überschreitet das Leselimit von 64 MiB.");
+    fail(gettext("Verzeichnis überschreitet das Leselimit von 64 MiB."));
   const parts = [];
   if (node.inline) parts.push(node.inline);
   else
@@ -480,7 +481,7 @@ export async function initialize({
   const existing = async () => {
     const node = await snapshot(client, id, signal);
     if (node.kind !== 2 || node.removed)
-      fail("Das Root-Objekt ist kein gültiges Verzeichnis.");
+      fail(gettext("Das Root-Objekt ist kein gültiges Verzeichnis."));
     return node;
   };
   try {
@@ -505,7 +506,7 @@ export async function initialize({
   }
 }
 export async function open({ bucket, connect, windows, ui, signal }) {
-  const window = windows.open({ title: `Dateien · ${bucket.name}`, signal }),
+  const window = windows.open({ title: gettext("Dateien · {0}", bucket.name), signal }),
     client = await connect();
   if (window.signal.aborted) return;
   const toolbar = document.createElement("div");
@@ -513,7 +514,7 @@ export async function open({ bucket, connect, windows, ui, signal }) {
   const note = document.createElement("p");
   note.className = "plugin-note";
   note.textContent =
-    "Dateien anklicken zum Herunterladen. Ordner erstellen, Umbenennen, Hochladen und Löschen sind für eine spätere Version geplant.";
+    gettext("Dateien anklicken zum Herunterladen. Ordner erstellen, Umbenennen, Hochladen und Löschen sind für eine spätere Version geplant.");
   const tree = document.createElement("ul");
   tree.className = "fs-tree";
   tree.setAttribute("role", "tree");
@@ -558,7 +559,7 @@ export async function open({ bucket, connect, windows, ui, signal }) {
             if (!details.open || loaded || busy) return;
             busy = true;
             try {
-              if (ancestors.has(entry.id)) fail("Zyklus im Verzeichnisbaum.");
+              if (ancestors.has(entry.id)) fail(gettext("Zyklus im Verzeichnisbaum."));
               await directory(
                 entry.id,
                 children,
@@ -592,7 +593,7 @@ export async function open({ bucket, connect, windows, ui, signal }) {
           );
           const size = document.createElement("span");
           size.className = "fs-size";
-          size.textContent = entry.node.length + " Bytes";
+          size.textContent = entry.node.length + (" " + gettext("Bytes"));
           li.append(size);
         } else {
           li.append(
@@ -600,9 +601,9 @@ export async function open({ bucket, connect, windows, ui, signal }) {
             document.createTextNode(
               entry.name +
                 " · " +
-                ({ 3: "Symbolischer Link", 4: "FIFO", 5: "Socket" }[
+                ({ 3: gettext("Symbolischer Link"), 4: "FIFO", 5: gettext("Socket") }[
                   entry.node.kind
-                ] ?? "Spezialdatei"),
+                ] ?? gettext("Spezialdatei")),
             ),
           );
         }
@@ -622,7 +623,7 @@ export async function open({ bucket, connect, windows, ui, signal }) {
     }
   };
   toolbar.append(
-    ui.button("Aktualisieren", refresh, { signal: window.signal }),
+    ui.button(gettext("Aktualisieren"), refresh, { signal: window.signal }),
   );
   await refresh();
 }

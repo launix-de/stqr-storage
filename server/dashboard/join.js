@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+import {gettext} from './i18n.js';
 import {Writer,Reader,envelope} from './protocol.js';
 import {authorizationHeader,signChallenge} from '/assets/sdk/auth.mjs';
 const STATUS=0x203b,PREPARE=0x203d,CHALLENGE=0x2043,$=id=>document.getElementById(id);
@@ -6,11 +7,11 @@ export function setupClusterJoin({connection,onJoined}){
  let busy=false,checking=false,joining=false,timer;
  async function request(op,body=new Uint8Array()){
   const packet=envelope(op,body),response=await fetch('/api/message',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/octet-stream','X-CSRF-Token':connection().csrf},body:packet.bytes});
-  if(!response.ok)throw Error('Beitritt konnte nicht vorbereitet werden ('+response.status+').');
+  if(!response.ok)throw Error(gettext("Beitritt konnte nicht vorbereitet werden (")+response.status+').');
   const r=new Reader(new Uint8Array(await response.arrayBuffer()));
-  if(r.u8()!==1||r.u8()!==2||r.u16()!==op||r.id()!==packet.id)throw Error('Ungültige Antwort der Node.');
+  if(r.u8()!==1||r.u8()!==2||r.u16()!==op||r.id()!==packet.id)throw Error(gettext("Ungültige Antwort der Node."));
   const status=Number(r.v()),h=new Reader(r.blob());let detail='';for(let i=0,n=h.count(100);i<n;i++){const tag=Number(h.v()),value=new Reader(h.blob());if(tag===3)detail=value.text()}h.done();
-  if(status>=300)throw Error(detail||'Beitritt nicht möglich ('+status+').');
+  if(status>=300)throw Error(gettext(detail)||gettext("Beitritt nicht möglich (")+status+').');
   return r;
  }
  async function refresh(){
@@ -29,7 +30,7 @@ export function setupClusterJoin({connection,onJoined}){
    const salt=challenge.text(),nonce=challenge.text();challenge.done();
    const proof=await signChallenge(username,password,salt,nonce);
    const r=await request(PREPARE,new Writer().text(address).text(username).text(proof).bytes());r.text();r.done();
-   joining=true;$('join-password').value='';$('join-progress').textContent='Beitritt läuft. Die Node wartet auf die Aufnahme durch den Cluster …';
+   joining=true;$('join-password').value='';$('join-progress').textContent=gettext("Beitritt läuft. Die Node wartet auf die Aufnahme durch den Cluster …");
    connection().stop();$('join-cancel').hidden=true;
    // Keep credentials only in this closure until target accounts are installed.
    // No localStorage, URL, saved config or automatic use of the old admin password.
