@@ -90,3 +90,59 @@ func TestPinnedReadConditionPrecedesShrunkRangeAndReleasesPins(t *testing.T) {
 		t.Fatal("read condition requested Sync")
 	}
 }
+
+func TestRecordRangePinOwnsOnlyVisibleBytes(t *testing.T) {
+	obj := &object{Info: Info{Length: 100}, Spans: []dataSpan{
+		{Offset: 3, Location: 1000, Skip: 7, Length: 20, Stored: 40},
+		{Offset: 70, Location: 3000, Skip: 9, Length: 30, Stored: 45},
+	}}
+	got := payloadRangeAllocations(obj, 13, 70)
+	if len(got) != 2 || got[0].off != 1017 || got[0].n != 10 || got[1].off != 3009 || got[1].n != 13 {
+		t.Fatal(got)
+	}
+	if got := payloadRangeAllocations(obj, 33, 30); len(got) != 0 {
+		t.Fatal(got)
+	}
+	if got := payloadRangeAllocations(obj, 95, math.MaxUint64); len(got) != 1 || got[0].off != 3034 || got[0].n != 5 {
+		t.Fatal(got)
+	}
+}
+
+func TestRecordRangePinSurvivesOverwrite(t *testing.T) {
+	v, _ := memoryVolume(t, 16<<20)
+	defer v.Close()
+	k := testKey(0x653)
+	data := bytes.Repeat([]byte{1}, 16*PageSize)
+	for i := range 16 {
+		data[i*PageSize] = byte(i)
+	}
+	if _, err := testPut(v, k, data, Options{Accepted: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := testPutRange(v, k, 0, []byte("check"), Options{Accepted: true}); err != nil {
+		t.Fatal(err)
+	}
+	off := 8*PageSize - 3
+	for _, opts := range []Options{{}, {Compare: []byte("check")}} {
+		pin, _, err := v.PinReadRecord(k, uint64(off), 13, opts, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = testPutRange(v, k, uint64(off), bytes.Repeat([]byte{99}, 13), Options{Accepted: true}); err != nil {
+			pin.Close()
+			t.Fatal(err)
+		}
+		var got [13]byte
+		n, err := pin.ReadAt(got[:], 0)
+		pin.Close()
+		if err != nil || n != 13 || !bytes.Equal(got[:], data[off:off+13]) {
+			t.Fatal(n, got, err)
+		}
+		if _, err = testPutRange(v, k, uint64(off), data[off:off+13], Options{Accepted: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if p, _, err := v.PinReadRecord(k, uint64(off), 13, Options{Compare: []byte("wrong")}, nil); p != nil || !errors.Is(err, ErrPrecondition) {
+		t.Fatal(err)
+	}
+}
