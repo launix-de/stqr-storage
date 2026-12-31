@@ -38,7 +38,7 @@ func TestKSTQRVirtualMachine(t *testing.T) {
 	// Focused scripts replace the same init section; combining them cannot
 	// represent a valid test and must fail before starting a guest.
 	selectedMode := ""
-	for _, mode := range []string{"ADAPTIVE", "DAMAGED", "ENCRYPTED", "EDIT_RETRY", "PLAIN_BIND", "CACHE_NEGATIVE", "POSTRESTART_PIN", "ASYNC_UNPIN", "SHARED_PINS", "CACHE_REOPEN", "DIRECTORY_CACHE", "INOTIFY", "BENCHMARK", "WRITE_BENCHMARK", "READ_WINDOW", "UDP_GET", "LOOP", "RESTART_ONLY", "OVERLAY", "OVERLAY_PROOF", "OUTAGE", "CACHE_RETENTION", "REFERENCE_LIMIT"} {
+	for _, mode := range []string{"ADAPTIVE", "DAMAGED", "ENCRYPTED", "EDIT_RETRY", "PLAIN_BIND", "CACHE_NEGATIVE", "POSTRESTART_PIN", "ASYNC_UNPIN", "SHARED_PINS", "CACHE_REOPEN", "DIRECTORY_CACHE", "INOTIFY", "BENCHMARK", "WRITE_BENCHMARK", "READ_WINDOW", "LOOP", "RESTART_ONLY", "OVERLAY", "OVERLAY_PROOF", "OUTAGE", "CACHE_RETENTION", "REFERENCE_LIMIT"} {
 		if os.Getenv("STQR_KERNEL_"+mode) == "1" {
 			if selectedMode != "" {
 				t.Fatalf("incompatible kernel fixture modes %s and %s; run them separately", selectedMode, mode)
@@ -887,7 +887,7 @@ func TestKSTQRVirtualMachine(t *testing.T) {
 	readBenchmark := os.Getenv("STQR_KERNEL_BENCHMARK") == "1" || adaptive
 	writeBenchmark := os.Getenv("STQR_KERNEL_WRITE_BENCHMARK") == "1"
 	benchmark := readBenchmark || writeBenchmark
-	if readBenchmark || selectedMode == "UDP_GET" {
+	if readBenchmark {
 		for i := 0; i < 32; i++ {
 			f, err := fs.Create(ctx, client.FilesystemRootID(), fmt.Sprintf("bench-%03d.php", i), 0644, 0, 0, false)
 			if err != nil {
@@ -1346,25 +1346,6 @@ rmmod kstqr
 		init = init[:begin] + script + init[end:]
 	}
 
-	if selectedMode == "UDP_GET" {
-		t.Setenv("STQR_UDP_GET", "1")
-		direct, _ := url.Parse(upstream.URL)
-		begin := strings.Index(init, "for attempt in 1 2 3 4; do")
-		end := strings.Index(init, "if dmesg |")
-		sum := sha256.Sum256(bytes.Repeat([]byte("R"), 1<<20))
-		script := fmt.Sprintf(`rmmod kstqr
-for mode in 0 1 1 0; do
- echo KSTQR_UDP_MODE "$mode"
- insmod /kstqr.ko udp_get=$mode
- /mount.kstqr --uri http://10.0.2.2:%s --bucket %s --credentials /readonly-credentials --readonly /readonly
- sha256sum /readonly/cache-reopen | grep '^%x '
- /throughput
- umount /readonly
- rmmod kstqr
-done
-`, direct.Port(), b.ID().String(), sum)
-		init = init[:begin] + script + init[end:]
-	}
 	if os.Getenv("STQR_KERNEL_READ_WINDOW") == "1" {
 		begin := strings.Index(init, "for attempt in 1 2 3 4; do")
 		end := strings.Index(init, "if dmesg |")
@@ -2061,14 +2042,6 @@ poweroff -f
 	}
 	if err != nil || !strings.Contains(string(output), "KSTQR_VM_PASS") || strings.Contains(string(output), "KSTQR_VM_FAIL") {
 		t.Fatalf("kernel VM: %v\n%s", err, output)
-	}
-	if selectedMode == "UDP_GET" {
-		n := s.udpGetBytes.Load()
-		if n == 0 {
-			t.Fatal("kernel read used no UDP data")
-		}
-		t.Logf("kernel UDP payload bytes: %d", n)
-		return
 	}
 	if selectedMode == "DAMAGED" {
 		if !bytes.Contains(output, []byte("KSTQR_DAMAGED_METADATA_PASS")) {

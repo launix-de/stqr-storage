@@ -120,7 +120,6 @@ void ks_queue_fence_work(struct work_struct *work)
 	queue_work(sq_fence_wq, work);
 }
 struct stqr_socket {
-	struct sq_udp *udp;
 	struct socket *sock;
 	struct timer_list receive_deadline;
 	void (*ready)(void *);
@@ -129,7 +128,6 @@ struct stqr_socket {
 	void (*previous_state_change)(struct sock *);
 	void (*previous_error_report)(struct sock *);
 };
-#include "udp.c"
 /* An unanswered request or partial frame may have no further TCP edge. Wake only the
  * existing receive work, never read/socket-fail in timer context. The parser
  * checks its inactivity clock and classifies the actual owner normally. */
@@ -215,13 +213,6 @@ void sq_set_readable(struct stqr_socket *s, void (*ready)(void *), void *arg)
 		s->previous_error_report = NULL;
 	}
 	write_unlock_bh(&sk->sk_callback_lock);
-	if (s->udp) {
-		sk = s->udp->sock->sk;
-		write_lock_bh(&sk->sk_callback_lock);
-		s->udp->ready = ready;
-		s->udp->arg = arg;
-		write_unlock_bh(&sk->sk_callback_lock);
-	}
 }
 void *sq_alloc(size_t n) { return kvzalloc(n ? n : 1, GFP_NOFS); }
 void sq_free(void *p) { kvfree(p); }
@@ -745,7 +736,6 @@ void sq_disconnect(struct stqr_socket *s)
 	if (s) {
 		timer_delete_sync(&s->receive_deadline);
 		sq_set_readable(s, NULL, NULL);
-		udp_close(s->udp);
 		kernel_sock_shutdown(s->sock, SHUT_RDWR);
 		sock_release(s->sock);
 		kfree(s);
@@ -758,14 +748,10 @@ int sq_wait(struct stqr_socket *s, unsigned ms)
 {
 	long left = msecs_to_jiffies(ms);
 	DEFINE_WAIT_FUNC(wait, woken_wake_function);
-	struct sock *udp = s->udp ? s->udp->sock->sk : NULL;
 	int ready;
 	add_wait_queue(sk_sleep(s->sock->sk), &wait);
 	for (;;) {
-		/* UDP recvmsg can move the entire backlog to reader_queue. */
-		ready = (udp && (!skb_queue_empty_lockless(&udp->sk_receive_queue) ||
-			!skb_queue_empty_lockless(&udp_sk(udp)->reader_queue) || READ_ONCE(udp->sk_err))) ||
-			!skb_queue_empty_lockless(&s->sock->sk->sk_receive_queue) ||
+		ready = !skb_queue_empty_lockless(&s->sock->sk->sk_receive_queue) ||
 			READ_ONCE(s->sock->sk->sk_err) ||
 			(READ_ONCE(s->sock->sk->sk_shutdown) & RCV_SHUTDOWN);
 		if (ready || !left || signal_pending(current))

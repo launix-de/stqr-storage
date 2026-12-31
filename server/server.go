@@ -78,7 +78,6 @@ type Server struct {
 	writeEpochRestored     bool
 	started                time.Time
 	netIn, netOut          atomic.Uint64
-	udpGetBytes            atomic.Uint64
 	sequence               atomic.Uint64
 	statsWake              chan struct{}
 	systemMu               sync.Mutex

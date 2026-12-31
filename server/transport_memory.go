@@ -553,13 +553,8 @@ func (ws *wsSession) tryQueueMessage(m client.Message) bool {
 	return false
 }
 func (ws *wsSession) releaseOutputMemory(wire []byte) {
-	if c := ws.detachOutputMemory(wire); c != nil {
-		c.Release()
-	}
-}
-func (ws *wsSession) detachOutputMemory(wire []byte) transportReleaseCredit {
 	if len(wire) == 0 {
-		return nil
+		return
 	}
 	s := &ws.memory
 	s.mu.Lock()
@@ -570,7 +565,9 @@ func (ws *wsSession) detachOutputMemory(wire []byte) transportReleaseCredit {
 		s.wake = nil
 	}
 	s.mu.Unlock()
-	return c
+	if c != nil {
+		c.Release()
+	}
 }
 func (ws *wsSession) closeMemoryAdmission() {
 	s := &ws.memory

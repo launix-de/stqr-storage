@@ -51,9 +51,6 @@ int sq_aes256gcm(const struct sq_bucket_crypto *crypto, const stqr_u8 nonce[12],
 int sq_auth_sign(const char *password, const stqr_u8 salt[16],
                  const void *message, size_t message_len, stqr_u8 signature[64]);
 int sq_connect(struct stqr_socket **out, const char *host, unsigned port, unsigned ms);
-int sq_udp_enabled(void);
-int sq_udp_start(struct stqr_socket *, unsigned, const stqr_u8 key[32]);
-int sq_udp_next(struct stqr_socket *, stqr_u8 **, size_t *);
 int sq_send(struct stqr_socket *, const void *, size_t);
 int sq_recv(struct stqr_socket *, void *, size_t);
 /* Nonblocking receive: positive actual bytes, -EAGAIN idle, EOF/error negative.

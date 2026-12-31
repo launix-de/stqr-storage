@@ -12,7 +12,7 @@
 struct timer_list { unsigned long due; int pending,running; pthread_mutex_t lock; pthread_cond_t done; };
 struct sock { pthread_rwlock_t sk_callback_lock; };
 struct socket {struct sock *sk;};
-struct stqr_socket {struct socket *sock;void *udp;struct timer_list receive_deadline;void(*ready)(void *);void *ready_arg;};
+struct stqr_socket {struct socket *sock;struct timer_list receive_deadline;void(*ready)(void *);void *ready_arg;};
 static unsigned long jiffies;
 static atomic_int freed,shutdowns,notices,delete_done;
 #define timer_container_of(var,timer,field) ((struct stqr_socket *)((char *)(timer)-offsetof(struct stqr_socket,field)))
@@ -30,7 +30,6 @@ static void sq_set_readable(struct stqr_socket *s,void(*fn)(void*),void *arg){as
 static void kernel_sock_shutdown(struct socket *s,int how){(void)s;assert(how==SHUT_RDWR);atomic_fetch_add(&shutdowns,1);}
 static void sock_release(struct socket *s){assert(!pthread_rwlock_destroy(&s->sk->sk_callback_lock));free(s->sk);free(s);}
 static void kfree(struct stqr_socket *s){assert(!s->receive_deadline.running);assert(!s->receive_deadline.pending);assert(!pthread_cond_destroy(&s->receive_deadline.done));assert(!pthread_mutex_destroy(&s->receive_deadline.lock));atomic_fetch_add(&freed,1);free(s);}
-static void udp_close(void *udp){assert(!udp);}
 #include "receive_timer_actual.h"
 struct gate {pthread_mutex_t lock;pthread_cond_t changed;int entered,release;};
 static void ready(void *arg){struct gate *g=arg;atomic_fetch_add(&notices,1);assert(!pthread_mutex_lock(&g->lock));g->entered=1;assert(!pthread_cond_broadcast(&g->changed));while(!g->release)assert(!pthread_cond_wait(&g->changed,&g->lock));assert(!pthread_mutex_unlock(&g->lock));}
