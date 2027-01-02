@@ -57,11 +57,13 @@ func bufferedFixture(t *testing.T) (*Filesystem, *observedWriteView, uint64) {
 	view := &observedWriteView{FilesystemView: base.Volume}
 	ctx, cancel := context.WithCancel(context.Background())
 	f := New(ctx, view, false)
+	f.writes.StopBackground()
 	h, err := f.Open("/buffered", OpenOptions{Create: true, Read: true, Write: true}, 0600)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
+		f.writes.StopBackground()
 		cancel()
 		view.mu.Lock()
 		view.writeErr, view.syncErr = nil, nil
@@ -248,31 +250,23 @@ func TestBufferedWindowsSyncPropagatesFenceError(t *testing.T) {
 
 func TestBufferedWindowsBackgroundPublicationReportsErrors(t *testing.T) {
 	f, view, h := bufferedFixture(t)
-	if _, err := f.Write(h, []byte("periodic"), 0); err != nil {
-		t.Fatal(err)
-	}
-	// Run the same callback synchronously to avoid time-based test races.
-	f.ioMu.Lock()
-	f.writeback.Stop()
-	f.writeback = nil
 	view.mu.Lock()
 	view.writeErr = syscall.EIO
 	view.mu.Unlock()
-	f.ioMu.Unlock()
-	f.backgroundWriteback()
+	if _, err := f.Write(h, []byte("periodic"), 0); err != nil {
+		t.Fatal(err)
+	}
+	f.writes.StartBackground(f.Context)
+	awaitWindowsWrites(t, view, 1)
 	view.mu.Lock()
 	view.writeErr = nil
 	view.mu.Unlock()
-	f.ioMu.Lock()
-	f.writeback.Stop()
-	f.writeback = nil
-	f.ioMu.Unlock()
-	f.backgroundWriteback()
+	awaitWindowsWrites(t, view, 2)
 	if err := f.Flush(h); !errors.Is(err, syscall.EIO) {
-		t.Fatal("successful retry erased prior background error", err)
+		t.Fatal("successful retry erased background failure", err)
 	}
 	if err := f.Flush(h); err != nil {
-		t.Fatal("background error was not consumed", err)
+		t.Fatal(err)
 	}
 }
 
@@ -300,6 +294,7 @@ func TestBufferedWindowsPartialWriteReportsAcceptedPrefix(t *testing.T) {
 
 func TestBufferedWindowsIdleWriterPublishes(t *testing.T) {
 	f, view, h := bufferedFixture(t)
+	f.writes.StartBackground(f.Context)
 	if _, err := f.Write(h, []byte("held open"), 0); err != nil {
 		t.Fatal(err)
 	}
@@ -336,10 +331,7 @@ func TestBufferedWindowsCancellationDuringBackgroundPublication(t *testing.T) {
 	if _, err := f.Write(h, []byte("retry during shutdown"), 0); err != nil {
 		t.Fatal(err)
 	}
-	f.ioMu.Lock()
-	f.writeback.Stop()
-	f.writeback = nil
-	f.ioMu.Unlock()
+	f.writes.StopBackground()
 	entered := make(chan struct{})
 	view.mu.Lock()
 	view.writeGate = func(ctx context.Context) error {
@@ -351,7 +343,7 @@ func TestBufferedWindowsCancellationDuringBackgroundPublication(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		f.backgroundWriteback()
+		_ = f.writes.FlushAll(ctx)
 	}()
 	select {
 	case <-entered:
@@ -381,10 +373,7 @@ func TestBufferedWindowsCancellationDuringBackgroundPublication(t *testing.T) {
 
 func TestWindowsBuffersSeveralBlocksBeforePublication(t *testing.T) {
 	f, view, h := bufferedFixture(t)
-	f.ioMu.Lock()
-	f.writeback = time.NewTimer(time.Hour)
-	f.ioMu.Unlock()
-	defer f.writeback.Stop()
+	f.writes.StopBackground()
 	for i := 0; i < 2; i++ {
 		if n, err := f.Write(h, bytes.Repeat([]byte{byte(i + 1)}, client.FSObjectSize), int64(i*client.FSObjectSize)); err != nil || n != client.FSObjectSize {
 			t.Fatal(n, err)
@@ -398,5 +387,22 @@ func TestWindowsBuffersSeveralBlocksBeforePublication(t *testing.T) {
 	}
 	if writes, syncs := view.observed(); writes != 1 || syncs != 0 {
 		t.Fatal("WinFsp did not publish a multi-block window", writes, syncs)
+	}
+}
+
+func awaitWindowsWrites(t *testing.T, view *observedWriteView, count int) {
+	t.Helper()
+	until := time.After(3 * time.Second)
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for {
+		if n, _ := view.observed(); n >= count {
+			return
+		}
+		select {
+		case <-tick.C:
+		case <-until:
+			t.Fatal("background write did not arrive")
+		}
 	}
 }

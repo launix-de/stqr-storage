@@ -4,9 +4,10 @@ package winfs
 import (
 	"context"
 	"errors"
-	"github.com/launix-de/stqr-storage/client"
 	"syscall"
 	"testing"
+
+	"github.com/launix-de/stqr-storage/client"
 )
 
 func TestReviewNativeCloseFailureSurvivesSuccessfulBackgroundRetry(t *testing.T) {
@@ -15,10 +16,6 @@ func TestReviewNativeCloseFailureSurvivesSuccessfulBackgroundRetry(t *testing.T)
 	if _, err := f.Write(h, []byte("last closed writer"), 0); err != nil {
 		t.Fatal(err)
 	}
-	f.ioMu.Lock()
-	f.writeback.Stop()
-	f.writeback = nil
-	f.ioMu.Unlock()
 	view.mu.Lock()
 	view.writeErr = syscall.EIO
 	view.mu.Unlock()
@@ -26,24 +23,20 @@ func TestReviewNativeCloseFailureSurvivesSuccessfulBackgroundRetry(t *testing.T)
 		t.Fatal(err)
 	}
 	// Native Windows Close has no application-visible error result.
-	if err := f.nativeClose(h); !errors.Is(err, syscall.EIO) {
+	if err := f.nativeClose(h); err != nil {
 		t.Fatal("fault not reached", err)
 	}
-	f.ioMu.Lock()
-	if f.writeback != nil {
-		f.writeback.Stop()
-		f.writeback = nil
-	}
-	f.ioMu.Unlock()
+	f.writes.StartBackground(f.Context)
+	awaitWindowsWrites(t, view, 1)
 	view.mu.Lock()
 	view.writeErr = nil
 	view.mu.Unlock()
-	f.backgroundWriteback()
+	awaitWindowsWrites(t, view, 2)
+	if err := f.Publish(context.Background()); !errors.Is(err, syscall.EIO) {
+		t.Fatal("successful retry erased background failure", err)
+	}
 	if _, err := view.Stat(context.Background(), id); !errors.Is(err, client.ErrNotFound) && !errors.Is(err, syscall.ENOENT) {
 		t.Fatal("recovered native close retained pin", err)
-	}
-	if err := f.Publish(context.Background()); !errors.Is(err, syscall.EIO) {
-		t.Fatal("successful background retry erased unreportable native Close failure", err)
 	}
 }
 
@@ -59,7 +52,7 @@ func TestReviewCancelledNativeCloseDrainsWithLiveShutdownContext(t *testing.T) {
 		t.Fatal(err)
 	}
 	cancel()
-	if err = f.nativeClose(h); !errors.Is(err, context.Canceled) {
+	if err = f.nativeClose(h); err != nil {
 		t.Fatal("cancel fixture", err)
 	}
 	if err = f.Publish(context.Background()); err != nil {
@@ -67,22 +60,24 @@ func TestReviewCancelledNativeCloseDrainsWithLiveShutdownContext(t *testing.T) {
 	}
 }
 
-func TestReviewUnrelatedNativeCloseRetiresItsOwnPinDespitePriorError(t *testing.T) {
+func TestReviewNativeCloseDoesNotConsumeUnreportableBackgroundError(t *testing.T) {
 	f, view, h := bufferedFixture(t)
-	id := mustHandle(t, f, h).id
-	if err := f.Remove("/buffered", false); err != nil {
+	if _, err := f.Write(h, []byte("retry"), 0); err != nil {
 		t.Fatal(err)
 	}
-	f.ioMu.Lock()
-	f.writebackErr = syscall.EIO
-	f.ioMu.Unlock()
-	if err := f.nativeClose(h); !errors.Is(err, syscall.EIO) {
-		t.Fatal("prior error not retained", err)
+	view.mu.Lock()
+	view.writeErr = syscall.EIO
+	view.mu.Unlock()
+	f.writes.StartBackground(f.Context)
+	awaitWindowsWrites(t, view, 1)
+	if err := f.nativeClose(h); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := view.Stat(context.Background(), id); !errors.Is(err, client.ErrNotFound) && !errors.Is(err, syscall.ENOENT) {
-		t.Fatal("unrelated prior error retained a clean inode pin", err)
-	}
+	view.mu.Lock()
+	view.writeErr = nil
+	view.mu.Unlock()
+	awaitWindowsWrites(t, view, 2)
 	if err := f.Publish(context.Background()); !errors.Is(err, syscall.EIO) {
-		t.Fatal("native close consumed unreportable prior error", err)
+		t.Fatal("native close consumed unreportable failure", err)
 	}
 }

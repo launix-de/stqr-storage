@@ -4,6 +4,46 @@
 #ifdef CONFIG_FSNOTIFY
 #include <linux/delay.h>
 
+static bool ks_notify_content_changed(const struct ks_node *old, const struct ks_node *new)
+{
+	return old->size != new->size || old->mtime != new->mtime || old->depth != new->depth ||
+		memcmp(old->digest, new->digest, 32) || memcmp(old->root.bytes, new->root.bytes, 32) ||
+		(!old->depth && old->size && memcmp(old->inline_data, new->inline_data, old->size));
+}
+static u32 ks_notify_node_mask(const struct ks_node *old, const struct ks_node *new)
+{
+	u32 mask = 0;
+	if (old->mode != new->mode || old->uid != new->uid || old->gid != new->gid ||
+	    old->links != new->links || old->xattrs_size != new->xattrs_size ||
+	    (old->xattrs_size && memcmp(old->xattrs, new->xattrs, old->xattrs_size)))
+		mask |= FS_ATTRIB;
+	if (old->kind == 1 && ks_notify_content_changed(old, new))
+		mask |= FS_MODIFY;
+	if ((old->links && !new->links) || (!old->removed && new->removed))
+		mask |= FS_DELETE_SELF;
+	return mask;
+}
+static u32 ks_notify_remote_mask(const struct ks_node *old, const struct ks_node *new,
+				u32 local_mask)
+{
+	return ks_notify_node_mask(old, new) & ~local_mask;
+}
+u32 ks_notify_local_mask(stqr_object_id id, const void *before, size_t before_size,
+			 const void *after, size_t after_size)
+{
+	struct ks_node *nodes = kmalloc_array(2, sizeof(*nodes), GFP_NOFS);
+	u32 mask = FS_ATTRIB | FS_MODIFY | FS_DELETE_SELF | FS_CREATE | FS_DELETE | FS_MOVE;
+	if (nodes && !ks_decode_cached(id, before, before_size, &nodes[0]) &&
+	    !ks_decode_cached(id, after, after_size, &nodes[1])) {
+		mask = ks_notify_node_mask(&nodes[0], &nodes[1]);
+		/* VFS supplies the native namespace events for our directory edit. */
+		if (nodes[1].kind == 2 && ks_notify_content_changed(&nodes[0], &nodes[1]))
+			mask |= FS_CREATE | FS_DELETE | FS_MOVE;
+	}
+	kfree(nodes);
+	return mask;
+}
+
 static void ks_name_event(struct inode *dir, struct ks_entry *e, u32 mask, u32 cookie)
 {
 	struct qstr name = QSTR_INIT(e->name, strlen(e->name));
@@ -111,7 +151,7 @@ static int ks_notify_rearm(struct ks_fs *f, stqr_object_id id, struct ks_snapsho
 }
 
 void ks_notify_change(struct ks_fs *f, stqr_object_id id, const void *raw, size_t len,
-		      struct ks_entry *entries, size_t count, bool local)
+		      struct ks_entry *entries, size_t count, u32 local_mask)
 {
 	struct ks_snapshot s = {0};
 	struct ks_node *old = NULL, *new = &s.node;
@@ -141,30 +181,21 @@ void ks_notify_change(struct ks_fs *f, stqr_object_id id, const void *raw, size_
 	if (!old || ks_decode_cached(id, raw, len, old))
 		goto out;
 	err = ks_notify_rearm(f, id, &s);
-	if (err == -ENOENT && !local)
+	if (err == -ENOENT && !(local_mask & FS_DELETE_SELF))
 		fsnotify_inode(i, FS_DELETE_SELF);
 	if (err)
 		goto out;
 	if (S_ISDIR(i->i_mode) && !new->removed && READ_ONCE(i->i_fsnotify_mask))
-		ks_notify_directory(f, i, old, new, entries, count, local);
-	if (local)
-		goto out;
-	if (old->mode != new->mode || old->uid != new->uid || old->gid != new->gid ||
-	    old->links != new->links || old->xattrs_size != new->xattrs_size ||
-	    (old->xattrs_size && memcmp(old->xattrs, new->xattrs, old->xattrs_size)))
-		mask |= FS_ATTRIB;
-	if (S_ISREG(i->i_mode) &&
-	    (old->size != new->size || old->mtime != new->mtime || old->depth != new->depth ||
-	     memcmp(old->digest, new->digest, 32) || memcmp(old->root.bytes, new->root.bytes, 32) ||
-	     (!old->depth && old->size && memcmp(old->inline_data, new->inline_data, old->size))))
-		mask |= FS_MODIFY;
-	if (mask) {
+		ks_notify_directory(f, i, old, new, entries, count,
+				    local_mask & (FS_CREATE | FS_DELETE | FS_MOVE));
+	mask = ks_notify_remote_mask(old, new, local_mask);
+	if (mask & (FS_ATTRIB | FS_MODIFY)) {
 		if (alias)
-			fsnotify_dentry(alias, mask);
+			fsnotify_dentry(alias, mask & (FS_ATTRIB | FS_MODIFY));
 		else
-			fsnotify_inode(i, mask);
+			fsnotify_inode(i, mask & (FS_ATTRIB | FS_MODIFY));
 	}
-	if ((old->links && !new->links) || (!old->removed && new->removed))
+	if (mask & FS_DELETE_SELF)
 		fsnotify_inode(i, FS_DELETE_SELF);
 out:
 	kfree(old);

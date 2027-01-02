@@ -106,7 +106,7 @@ struct ks_notice {
 	size_t size, count, charge;
 	struct ks_entry *directory;
 	unsigned writers;
-	bool local;
+	u32 local_mask;
 };
 static bool watched(struct ks_cache *c)
 {
@@ -132,7 +132,7 @@ static void compare_notice(struct work_struct *work)
 	struct ks_notice *n = container_of(work, struct ks_notice, work);
 	struct ks_cache *c = n->cache;
 
-	ks_notify_change(c->fs, n->id, n->raw, n->size, n->directory, n->count, n->local);
+	ks_notify_change(c->fs, n->id, n->raw, n->size, n->directory, n->count, n->local_mask);
 	mutex_lock(&c->lock);
 	release_notice(n);
 	mutex_unlock(&c->lock);
@@ -178,7 +178,8 @@ static void notice_change(struct ks_cache *c, struct cached_inode *e)
 	if (!n->writers)
 		queue_work(c->notices, &n->work);
 }
-void ks_notify_complete(struct ks_fs *f, struct ks_notify_writer *w, bool success)
+void ks_notify_complete(struct ks_fs *f, struct ks_notify_writer *w, bool success,
+			const void *before, size_t before_size, const void *after, size_t after_size)
 {
 	struct ks_cache *c = f->cache;
 	struct ks_notice *n;
@@ -186,7 +187,11 @@ void ks_notify_complete(struct ks_fs *f, struct ks_notify_writer *w, bool succes
 	list_del(&w->link);
 	n = w->notice;
 	if (n) {
-		n->local |= success;
+		/* A local data write can overlap a remote chmod before comparison.
+		 * Suppress only the event classes our successful CAS actually changed;
+		 * marking the entire invalidation local would swallow the remote edit. */
+		if (success)
+			n->local_mask |= ks_notify_local_mask(w->id, before, before_size, after, after_size);
 		if (!--n->writers) {
 			if (c->notices)
 				queue_work(c->notices, &n->work);
@@ -210,7 +215,8 @@ void ks_notify_stop(struct ks_fs *f)
 		destroy_workqueue(q);
 }
 #else
-void ks_notify_complete(struct ks_fs *f, struct ks_notify_writer *w, bool success) {}
+void ks_notify_complete(struct ks_fs *f, struct ks_notify_writer *w, bool success,
+			const void *before, size_t before_size, const void *after, size_t after_size) {}
 void ks_notify_stop(struct ks_fs *f) {}
 static void notice_change(struct ks_cache *c, struct cached_inode *e) {}
 #endif

@@ -17,7 +17,7 @@ func TestReviewFUSEOneShotReleaseRetiresPinAfterRecoveredPublication(t *testing.
 	ctx := context.Background()
 	filesystem, store := newTestFS(t)
 	view := &fuseBufferedTestView{Filesystem: filesystem}
-	root := NewFUSERoot(view)
+	root := newCallbackFUSERoot(t, view)
 	fusefs.NewNodeFS(root, &fusefs.Options{NullPermissions: true})
 	var entry fuse.EntryOut
 	inode, h, _, errno := root.Create(ctx, "one-shot", syscall.O_RDWR, 0600, &entry)
@@ -32,11 +32,14 @@ func TestReviewFUSEOneShotReleaseRetiresPinAfterRecoveredPublication(t *testing.
 		t.Fatal(errno)
 	}
 	view.fail = true
-	if errno = h.(*fsOpenFile).Release(ctx); errno != syscall.EIO {
+	if errno = h.(*fsOpenFile).Release(ctx); errno != 0 {
 		t.Fatal("fault not reached", errno)
 	}
 	// The real go-fuse bridge drops the file entry and ignores Release's errno.
 	h = nil
+	if err := root.Publish(ctx); !errors.Is(err, syscall.EIO) {
+		t.Fatal("queued failure not reached", err)
+	}
 	view.fail = false
 	if err := root.numbers.buffer.FlushAll(ctx); err != nil {
 		t.Fatal(err)

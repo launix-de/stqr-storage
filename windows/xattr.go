@@ -81,8 +81,8 @@ func (f *Filesystem) SetXattr(p, name string, value []byte, flags int) error {
 	if !ok {
 		return syscall.EOPNOTSUPP
 	}
-	f.ioMu.Lock()
-	defer f.ioMu.Unlock()
+	unlock := f.lockInode(info.ID)
+	defer unlock()
 	if err := f.publishLocked(f.Context, info.ID); err != nil {
 		return err
 	}
@@ -103,8 +103,8 @@ func (f *Filesystem) RemoveXattr(p, name string) error {
 	if !ok {
 		return syscall.EOPNOTSUPP
 	}
-	f.ioMu.Lock()
-	defer f.ioMu.Unlock()
+	unlock := f.lockInode(info.ID)
+	defer unlock()
 	if err := f.publishLocked(f.Context, info.ID); err != nil {
 		return err
 	}

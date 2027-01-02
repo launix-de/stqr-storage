@@ -438,7 +438,7 @@ static int cas_object(struct ks_fs *f, stqr_object_id id, const void *p, size_t 
 	if (!ordered || err || !ks_cache_cas_matches(f, id, p, n, &info, &completed_scope))
 		ks_cache_forget(f, id);
 	if (writer.link.next)
-		ks_notify_complete(f, &writer, !err);
+		ks_notify_complete(f, &writer, !err, expected, expected_size, p, n);
 	mutex_unlock(&rpc->lock);
 	return err;
 }

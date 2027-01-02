@@ -345,16 +345,23 @@ func run(ctx context.Context, opt options, out io.Writer) error {
 		return err
 	}
 	writeBuffer := client.NewFileWriteBuffer(filesystem.WriteAt)
-	mounted, err := client.MountFilesystem(filesystem, opt.mountpoint, client.FSMountOptions{WriteBuffer: writeBuffer, Debug: opt.debug, ReadOnly: conn == nil, AllowOther: opt.allowOther})
+	mounted, err := client.MountFilesystem(filesystem, opt.mountpoint, client.FSMountOptions{Context: ctx, WriteBuffer: writeBuffer, Debug: opt.debug, ReadOnly: conn == nil, AllowOther: opt.allowOther})
 	if err != nil {
 		return fmt.Errorf("mount: %w", err)
 	}
 	fmt.Fprintln(out, "stqr-fuse: mounted", opt.mountpoint)
 	done := make(chan struct{})
+	finish := func() error {
+		var sync func(context.Context) error
+		if conn != nil {
+			sync = conn.Sync
+		}
+		return drainFilesystemWrites(ctx, writeBuffer, sync)
+	}
 	go func() { mounted.Wait(); close(done) }()
 	select {
 	case <-done: // Includes external fusermount -u.
-		return writeBuffer.FlushAll(context.WithoutCancel(ctx))
+		return finish()
 	case <-ctx.Done():
 		if err = mounted.Unmount(); err != nil {
 			// Keep serving a busy mount; closing the bucket connection here would
@@ -362,8 +369,21 @@ func run(ctx context.Context, opt options, out io.Writer) error {
 			fmt.Fprintln(out, "stqr-fuse: unmount:", err, "(still serving; unmount externally)")
 		}
 		<-done
-		return writeBuffer.FlushAll(context.WithoutCancel(ctx))
+		return finish()
 	}
+}
+
+// Shutdown uses a live bounded context after callbacks have stopped. Always
+// fence accepted publications, including when a different inode failed to drain.
+func drainFilesystemWrites(ctx context.Context, buffer *client.FileWriteBuffer, sync func(context.Context) error) error {
+	buffer.StopBackground()
+	live, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	err := buffer.FlushAll(live)
+	if sync != nil {
+		err = errors.Join(err, sync(live))
+	}
+	return err
 }
 
 func main() {

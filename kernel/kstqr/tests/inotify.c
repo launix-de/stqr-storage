@@ -24,6 +24,10 @@ static void write_file(const char *path, char c)
 /* Read every event in the batch, including a MOVED_TO queued with MOVED_FROM. */
 static void expect_events(int fd, int wd, uint32_t mask, const char *name)
 {
+	printf("KSTQR_INOTIFY_WAIT_%s mask=%x name=%s\n",
+	       mask & IN_ATTRIB ? "ATTRIB" : mask & IN_MOVE ? "MOVE" :
+	       mask & IN_CREATE ? "CREATE" : mask & IN_DELETE ? "DELETE" : "MODIFY",
+	       mask, name ? name : "(inode)");
 	struct pollfd p = {.fd = fd, .events = POLLIN};
 	char buf[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
 	uint32_t cookie = 0;

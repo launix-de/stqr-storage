@@ -948,12 +948,28 @@ struct ks_file_reference {
 	bool retained;
 	unsigned users;
 };
+/* Allocated at open, so final fput never needs an allocation to preserve dirty
+ * bytes and orphan protection until background publication completes. */
+struct ks_file_handle {
+	struct ks_file_reference *reference;
+	struct inode *inode;
+	struct list_head closing;
+};
+/* Completion-driven, coalesced wakeup; no close worker occupies a thread while
+ * waiting for an accepted reply. Also wake on unrelated completion: it may
+ * release the mount-wide writeback credit needed by another closing inode. */
+static void ks_close_progress(struct ks_fs *f)
+{
+	if (atomic_read(&f->close_pending))
+		mod_delayed_work(f->close_queue, &f->close_work, 0);
+}
 /* Only open groups with a successful small buffered write are candidates.
- * No extra reference survives the final release. The group is pinned by
- * the submitting file until its write completes. */
+ * A dirty final release hands its reference to completion-driven retirement;
+ * an open file or that handoff protects the group until publication. */
 static void ks_note_small_write(struct file *file)
 {
-	struct ks_file_reference *ref = file->private_data;
+	struct ks_file_handle *handle = file->private_data;
+	struct ks_file_reference *ref = handle->reference;
 	struct ks_fs *f = ref->fs;
 
 	spin_lock(&f->inode_lock);
@@ -1426,6 +1442,7 @@ static void ks_write_batch_worker(struct work_struct *work)
 		iput(i);
 		kfree(jobs[j]);
 	}
+	ks_close_progress(f);
 }
 static void ks_cancel_write_batch(struct writeback_control *wbc,
 				  struct ks_write_batch *batch)
@@ -1569,6 +1586,10 @@ static int ks_writepages(struct address_space *mapping, struct writeback_control
 	if (!batch)
 		return -ENOMEM;
 	batch->limit = (size_t)capacity * PAGE_SIZE;
+	/* Protect the clean-folio -> writeback transition from close retirement. */
+	spin_lock(&KS_I(mapping->host)->writeback_lock);
+	KS_I(mapping->host)->writeback_preparing++;
+	spin_unlock(&KS_I(mapping->host)->writeback_lock);
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 9, 0)
 	{
 		struct ks_writeback_context ctx = {.mapping = mapping, .batch = batch};
@@ -1593,6 +1614,13 @@ static int ks_writepages(struct address_space *mapping, struct writeback_control
 		first_error = error;
 	sq_free(batch->data);
 	kfree(batch);
+	spin_lock(&KS_I(mapping->host)->writeback_lock);
+	KS_I(mapping->host)->writeback_preparing--;
+	spin_unlock(&KS_I(mapping->host)->writeback_lock);
+	if (!atomic64_read(&f->wb_pending) &&
+	    !mapping_tagged(mapping, PAGECACHE_TAG_DIRTY) &&
+	    !mapping_tagged(mapping, PAGECACHE_TAG_WRITEBACK))
+		ks_close_progress(f);
 	if (first_error == -EAGAIN && wbc->sync_mode != WB_SYNC_ALL) {
 		atomic64_inc(&f->wb_deferred);
 		return 0;
@@ -1740,12 +1768,13 @@ static int ks_mmap(struct file *file, struct vm_area_struct *vma)
 	return err;
 }
 /* Let independent small writes share an explicit checkpoint. Ordinary
- * close only publishes its own mapping. WB_SYNC_NONE leaves the normal
+ * close queues its own mapping for publication. WB_SYNC_NONE leaves the normal
  * FIFO, retry and errseq paths intact. Never wait for another file's
  * checkpoint or consume its errors. */
 static void ks_start_small_writes(struct file *file)
 {
-	struct ks_file_reference *ref = file->private_data;
+	struct ks_file_handle *handle = file->private_data;
+	struct ks_file_reference *ref = handle ? handle->reference : NULL;
 	struct inode *pending[15]; /* Up to 16 files including the caller. */
 	unsigned int count = 0;
 	struct ks_fs *f;
@@ -1785,14 +1814,12 @@ static int ks_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 	err = file_write_and_wait_range(file, start, end);
 	return err ? err : ks_checkpoint(file_inode(file)->i_sb->s_fs_info);
 }
-/* VFS propagates flush errors from close(), including dup-close. The final
- * release return value is ignored, so release alone cannot report publication
- * failure. Retain its lifetime check too: mmap and in-flight AIO can outlive
- * descriptor close and dirty more pages before their final fput. */
+/* close reports already observed writeback errors, but does not publish or
+ * checkpoint dirty pages. Explicit fsync/syncfs remain the waiting boundaries. */
 static int ks_flush_file(struct file *file, fl_owner_t owner)
 {
     (void)owner;
-    return file_write_and_wait_range(file, 0, LLONG_MAX);
+    return file_check_and_advance_wb_err(file);
 }
 static void ks_put_reference(struct inode *inode, struct ks_file_reference *ref, bool retain)
 {
@@ -1843,12 +1870,16 @@ static int ks_open_file(struct inode *inode, struct file *file)
 	struct ks_fs *f = inode->i_sb->s_fs_info;
 	struct ks_inode *ki = KS_I(inode);
 	struct ks_file_reference *ref;
+	struct ks_file_handle *handle;
 	struct ks_snapshot snapshot = {0};
 	stqr_object_id id = ki->id;
 	unsigned saved;
 	int err = generic_file_open(inode, file);
 	if (err)
 		return err;
+	handle = kzalloc(sizeof(*handle), GFP_NOFS);
+	if (!handle)
+		return -ENOMEM;
 	saved = enter_fs(f);
 	mutex_lock(&ki->reference_lock);
 	ref = ki->reference;
@@ -1892,30 +1923,98 @@ static int ks_open_file(struct inode *inode, struct file *file)
 opened:
 	if (err)
 		ks_put_reference(inode, ref, false);
-	else
-		file->private_data = ref;
+	else {
+		handle->reference = ref;
+		file->private_data = handle;
+	}
 	leave_fs(f, saved);
+	if (err)
+		kfree(handle);
 	return err;
 unlock:
 	mutex_unlock(&ki->reference_lock);
 	leave_fs(f, saved);
+	kfree(handle);
 	return err;
+}
+static bool ks_close_busy(struct inode *inode)
+{
+	bool busy;
+	spin_lock(&KS_I(inode)->writeback_lock);
+	busy = mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY) ||
+		mapping_tagged(inode->i_mapping, PAGECACHE_TAG_WRITEBACK) ||
+		KS_I(inode)->writeback_preparing;
+	spin_unlock(&KS_I(inode)->writeback_lock);
+	return busy;
+}
+static void ks_close_worker(struct work_struct *work)
+{
+	struct ks_fs *f = container_of(to_delayed_work(work), struct ks_fs, close_work);
+	unsigned budget = atomic_read(&f->close_pending);
+	bool retry = false;
+	while (budget--) {
+		struct ks_file_handle *handle;
+		struct inode *inode;
+		bool busy;
+		int err;
+		spin_lock(&f->close_lock);
+		handle = list_first_entry_or_null(&f->closing, struct ks_file_handle, closing);
+		if (handle)
+			list_del_init(&handle->closing);
+		spin_unlock(&f->close_lock);
+		if (!handle)
+			break;
+		inode = handle->inode;
+		/* WB_SYNC_NONE only submits work. The original owner connection's
+		 * accepted completion eventually wakes us via ks_close_progress. */
+		err = mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY) ?
+			filemap_flush(inode->i_mapping) : 0;
+		if (err && err != -EAGAIN)
+			mapping_set_error(inode->i_mapping, err);
+		busy = ks_close_busy(inode);
+		if (!busy || READ_ONCE(f->stopping)) {
+			ks_put_reference(inode, handle->reference, busy);
+			iput(inode);
+			kfree(handle);
+			atomic_dec(&f->close_pending);
+			up(&f->close_slots);
+			wake_up_all(&f->close_wait);
+		} else {
+			spin_lock(&f->close_lock);
+			list_add_tail(&handle->closing, &f->closing);
+			spin_unlock(&f->close_lock);
+			/* Allocation failure/backoff may leave no in-flight callback.
+			 * Retry only that exceptional case; ordinary completion is event driven. */
+			retry |= err || !atomic64_read(&f->wb_pending);
+		}
+	}
+	if (retry && atomic_read(&f->close_pending))
+		queue_delayed_work(f->close_queue, &f->close_work, HZ);
 }
 static int ks_release_file(struct inode *inode, struct file *file)
 {
-	struct ks_file_reference *ref = file->private_data;
-	int err;
-	if (!ref)
+	struct ks_file_handle *handle = file->private_data;
+	struct ks_fs *f = inode->i_sb->s_fs_info;
+	if (!handle)
 		return 0;
-	/* VMAs retain struct file, so this runs after the final mmap/dup/fork
-	 * reference. Dirty bytes must reach accepted storage before dropping their
-	 * lifetime protection; this adds no persistence fence. */
-	err = file_write_and_wait_range(file, 0, LLONG_MAX);
 	file->private_data = NULL;
-	if (err)
-		pr_warn_ratelimited("kstqr: retaining open reference after writeback close error: %d\n", err);
-	ks_put_reference(inode, ref, !!err);
-	return err;
+	if (!ks_close_busy(inode)) {
+		ks_put_reference(inode, handle->reference, false);
+		kfree(handle);
+		return 0;
+	}
+	/* Only a full bounded queue applies backpressure. mmap/AIO retain struct
+	 * file until this final release, and the worker then owns its inode and
+	 * reference group independently of the descriptor's lifetime. */
+	down(&f->close_slots);
+	ihold(inode);
+	handle->inode = inode;
+	spin_lock(&f->close_lock);
+	list_add_tail(&handle->closing, &f->closing);
+	atomic_inc(&f->close_pending);
+	spin_unlock(&f->close_lock);
+	ks_close_progress(f);
+	return 0;
 }
 
 void ks_schedule_orphans(struct ks_fs *f)
@@ -2292,11 +2391,21 @@ static void ks_close_lower(struct ks_fs *f)
 	kfree(f->url);
 	kfree(f);
 }
+static void ks_drain_closes(struct ks_fs *f)
+{
+	if (!f->close_queue)
+		return;
+	if (f->write_queue)
+		flush_workqueue(f->write_queue);
+	ks_close_progress(f);
+	wait_event(f->close_wait, !atomic_read(&f->close_pending));
+}
 static void ks_put_super(struct super_block *sb)
 {
 	struct ks_fs *f = sb->s_fs_info;
 	if (!f)
 		return;
+	ks_drain_closes(f);
 	WRITE_ONCE(f->stopping, true);
 	cancel_delayed_work_sync(&f->orphan_work);
 	ks_orphan_clear_waiting(f);
@@ -2307,6 +2416,14 @@ static void ks_put_super(struct super_block *sb)
 	if (f->write_queue) {
 		destroy_workqueue(f->write_queue);
 		f->write_queue = NULL;
+	}
+	/* Close retirement needs writeback completion events and owns inode/orphan
+	 * references; drain it before destroying the writeback producer. */
+	if (f->close_queue) {
+		wait_event(f->close_wait, !atomic_read(&f->close_pending));
+		cancel_delayed_work_sync(&f->close_work);
+		destroy_workqueue(f->close_queue);
+		f->close_queue = NULL;
 	}
 	/* Read/writeback jobs can finish by retiring a PIN or completing an
 	 * interrupted intent. Keep the mount-owned retirement queue and both
@@ -2545,6 +2662,13 @@ static int ks_fill_super(struct super_block *sb, struct fs_context *fc)
   * writeback they can wait for (including O_SYNC and stable folios). */
  f->write_queue = alloc_workqueue("kstqr-write", WQ_UNBOUND | WQ_MEM_RECLAIM, 32);
  if (!f->write_queue) { ks_put_super(sb); return -ENOMEM; }
+ sema_init(&f->close_slots, 64);
+ spin_lock_init(&f->close_lock);
+ INIT_LIST_HEAD(&f->closing);
+ init_waitqueue_head(&f->close_wait);
+ INIT_DELAYED_WORK(&f->close_work, ks_close_worker);
+ f->close_queue = alloc_workqueue("kstqr-close", WQ_UNBOUND | WQ_MEM_RECLAIM, 1);
+ if (!f->close_queue) { ks_put_super(sb); return -ENOMEM; }
 
 	saved = enter_fs(f);
 	err = 0;
@@ -2860,8 +2984,10 @@ static void ks_kill_sb(struct super_block *sb)
 	if (sb->s_magic == 0x53544244)
 		ks_bd_kill_sb(sb);
 	else {
-		if (sb->s_op == &ks_super_ops && sb->s_fs_info)
+		if (sb->s_op == &ks_super_ops && sb->s_fs_info) {
+			ks_drain_closes(sb->s_fs_info);
 			ks_notify_stop(sb->s_fs_info);
+		}
 		kill_anon_super(sb);
 	}
 }
