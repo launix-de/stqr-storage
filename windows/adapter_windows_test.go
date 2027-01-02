@@ -120,8 +120,8 @@ func TestWindowsBufferedCallbacks(t *testing.T) {
 	if code := a.Flush("/buffered", h); code != 0 {
 		t.Fatal(code)
 	}
-	if writes, syncs := view.observed(); writes != 1 || syncs != 0 {
-		t.Fatal("native cleanup added a durability fence", writes, syncs)
+	if writes, syncs := view.observed(); writes != 0 || syncs != 0 {
+		t.Fatal("native cleanup waited for publication", writes, syncs)
 	}
 	if code := a.Fsync("/buffered", false, h); code != 0 {
 		t.Fatal(code)

@@ -9,7 +9,6 @@ import (
 	"strings"
 	"sync"
 	"syscall"
-	"time"
 
 	"github.com/launix-de/stqr-storage/client"
 )
@@ -47,16 +46,14 @@ type Filesystem struct {
 	next        uint64
 	handles     map[uint64]handle
 	directories map[string][]Entry
-	// ioMu orders accepted byte-range publication against reads, metadata,
-	// atomic append and dropping an inode's final open reference.
-	ioMu         sync.Mutex
-	writes       *client.FileWriteBuffer
-	writeback    *time.Timer
-	writebackErr error
+	writes      *client.FileWriteBuffer
+	inodes      map[client.ObjectID]*inodeOperation
 }
 
 func New(ctx context.Context, f FilesystemView, readonly bool) *Filesystem {
-	return &Filesystem{Context: ctx, Volume: f, ReadOnly: readonly, handles: map[uint64]handle{}, directories: map[string][]Entry{}, writes: client.NewFileWriteBuffer(f.WriteAt)}
+	fs := &Filesystem{Context: ctx, Volume: f, ReadOnly: readonly, handles: map[uint64]handle{}, directories: map[string][]Entry{}, writes: client.NewFileWriteBuffer(f.WriteAt), inodes: make(map[client.ObjectID]*inodeOperation)}
+	fs.writes.StartBackground(ctx)
+	return fs
 }
 func clean(p string) (string, error) {
 	if strings.ContainsAny(p, "\x00\\") || !strings.HasPrefix(p, "/") {
@@ -65,8 +62,10 @@ func clean(p string) (string, error) {
 	return path.Clean(p), nil
 }
 func (f *Filesystem) Lookup(p string) (client.FSInfo, error) {
-	f.ioMu.Lock()
-	defer f.ioMu.Unlock()
+	var before uint64
+	if f.writes != nil {
+		before = f.writes.PublicationGeneration()
+	}
 	p, e := clean(p)
 	if e != nil {
 		return client.FSInfo{}, e
@@ -84,7 +83,13 @@ func (f *Filesystem) Lookup(p string) (client.FSInfo, error) {
 			return info, e
 		}
 	}
-	return f.pendingInfo(info), nil
+	info = f.pendingInfo(info)
+	if f.writes != nil && before != f.writes.PublicationGeneration() {
+		unlock := f.lockInode(info.ID)
+		defer unlock()
+		return f.statWithPending(info.ID)
+	}
+	return info, nil
 }
 func (f *Filesystem) parent(p string) (client.ObjectID, string, error) {
 	p, e := clean(p)
@@ -181,12 +186,12 @@ func (f *Filesystem) Open(p string, o OpenOptions, mode uint32) (uint64, error) 
 		if !o.Write {
 			return 0, syscall.EACCES
 		}
-		f.ioMu.Lock()
+		unlock := f.lockInode(info.ID)
 		e = f.publishLocked(f.Context, info.ID)
 		if e == nil {
 			_, e = f.Volume.Truncate(f.Context, info.ID, 0)
 		}
-		f.ioMu.Unlock()
+		unlock()
 		if e != nil {
 			return 0, e
 		}
@@ -268,27 +273,12 @@ func (f *Filesystem) closeHandle(h uint64, native bool) error {
 	f.mu.Unlock()
 	v.active.Lock()
 	defer v.active.Unlock()
-	f.ioMu.Lock()
-	defer f.ioMu.Unlock()
-	deferNative := func(err error) error {
+	unlock := f.lockInode(v.id)
+	defer unlock()
+	if native {
 		id, token, view := v.id, v.token, f.Volume
 		f.writes.DeferRelease(id, token, func(ctx context.Context) error { return view.Release(ctx, id, token) })
-		f.rememberNativeErrorLocked(err)
-		f.startWritebackLocked()
-		return err
-	}
-	if native {
-		prior := f.takeWritebackErrorLocked()
-		if err := f.writes.Flush(f.Context, v.id); err != nil {
-			return deferNative(errors.Join(prior, err))
-		}
-		if err := f.Volume.Release(f.Context, v.id, v.token); err != nil {
-			return deferNative(errors.Join(prior, err))
-		}
-		// A prior failure on another inode remains reportable, but must not
-		// keep this successfully published and released inode pinned.
-		f.rememberNativeErrorLocked(prior)
-		return prior
+		return nil
 	}
 	if err := f.publishLocked(f.Context, v.id); err != nil {
 		// Do not drop the reference protecting dirty data. A direct caller can
@@ -298,7 +288,13 @@ func (f *Filesystem) closeHandle(h uint64, native bool) error {
 		f.mu.Unlock()
 		return err
 	}
-	return f.Volume.Release(f.Context, v.id, v.token)
+	if err := f.Volume.Release(f.Context, v.id, v.token); err != nil {
+		f.mu.Lock()
+		f.handles[h] = v
+		f.mu.Unlock()
+		return err
+	}
+	return nil
 }
 func (f *Filesystem) Stat(p string, h uint64) (client.FSInfo, error) {
 	if h == 0 || h == ^uint64(0) {
@@ -309,10 +305,9 @@ func (f *Filesystem) Stat(p string, h uint64) (client.FSInfo, error) {
 		return client.FSInfo{}, e
 	}
 	defer release()
-	f.ioMu.Lock()
-	defer f.ioMu.Unlock()
-	info, err := f.Volume.Stat(f.Context, v.id)
-	return f.pendingInfo(info), err
+	unlock := f.lockInode(v.id)
+	defer unlock()
+	return f.statWithPending(v.id)
 }
 func (f *Filesystem) Read(h uint64, data []byte, off int64) (int, error) {
 	v, release, e := f.acquire(h)
@@ -323,8 +318,14 @@ func (f *Filesystem) Read(h uint64, data []byte, off int64) (int, error) {
 	if !v.options.Read {
 		return 0, syscall.EBADF
 	}
-	f.ioMu.Lock()
-	defer f.ioMu.Unlock()
+	unlock := f.lockInode(v.id)
+	defer unlock()
+	if err := f.Context.Err(); err != nil {
+		return 0, err
+	}
+	if f.writes.ReadLocal(v.id, data, off) {
+		return len(data), nil
+	}
 	if err := f.publishLocked(f.Context, v.id); err != nil {
 		return 0, err
 	}
@@ -342,9 +343,9 @@ func (f *Filesystem) Write(h uint64, data []byte, off int64) (int, error) {
 	if !v.options.Write {
 		return 0, syscall.EBADF
 	}
-	f.ioMu.Lock()
-	defer f.ioMu.Unlock()
-	if err := f.takeWritebackErrorLocked(); err != nil {
+	unlock := f.lockInode(v.id)
+	defer unlock()
+	if err := f.writes.TakeError(v.id); err != nil {
 		return 0, err
 	}
 	if v.options.Append {
@@ -356,9 +357,6 @@ func (f *Filesystem) Write(h uint64, data []byte, off int64) (int, error) {
 		return f.Volume.Append(f.Context, v.id, data)
 	}
 	n, err := f.writes.Write(f.Context, v.id, data, off)
-	if n > 0 {
-		f.startWritebackLocked()
-	}
 	return n, err
 }
 func (f *Filesystem) Setattr(p string, h uint64, a client.FSAttributes) error {
@@ -374,8 +372,8 @@ func (f *Filesystem) Setattr(p string, h uint64, a client.FSAttributes) error {
 		if a.Size != nil && !v.options.Write {
 			return syscall.EBADF
 		}
-		f.ioMu.Lock()
-		defer f.ioMu.Unlock()
+		unlock := f.lockInode(v.id)
+		defer unlock()
 		if e = f.publishLocked(f.Context, v.id); e != nil {
 			return e
 		}
@@ -386,8 +384,8 @@ func (f *Filesystem) Setattr(p string, h uint64, a client.FSAttributes) error {
 	if e != nil {
 		return e
 	}
-	f.ioMu.Lock()
-	defer f.ioMu.Unlock()
+	unlock := f.lockInode(info.ID)
+	defer unlock()
 	if e = f.publishLocked(f.Context, info.ID); e != nil {
 		return e
 	}
@@ -412,8 +410,8 @@ func (f *Filesystem) Sync(p string, h uint64) error {
 			return e
 		}
 		defer release()
-		f.ioMu.Lock()
-		defer f.ioMu.Unlock()
+		unlock := f.lockInode(v.id)
+		defer unlock()
 		if e = f.publishLocked(f.Context, v.id); e != nil {
 			return e
 		}
@@ -423,8 +421,8 @@ func (f *Filesystem) Sync(p string, h uint64) error {
 	if e != nil {
 		return e
 	}
-	f.ioMu.Lock()
-	defer f.ioMu.Unlock()
+	unlock := f.lockInode(info.ID)
+	defer unlock()
 	if e = f.publishLocked(f.Context, info.ID); e != nil {
 		return e
 	}
@@ -539,4 +537,32 @@ func (f *Filesystem) Symlink(target, p string) error {
 	}
 	_, e = links.Symlink(f.Context, parent, name, target, f.UID, gid)
 	return e
+}
+
+// Entries live only while an operation holds or waits for this inode lock.
+// Independent files do not wait behind another file's network acknowledgement.
+type inodeOperation struct {
+	mu   sync.Mutex
+	refs int
+}
+
+func (f *Filesystem) lockInode(id client.ObjectID) func() {
+	f.mu.Lock()
+	op := f.inodes[id]
+	if op == nil {
+		op = &inodeOperation{}
+		f.inodes[id] = op
+	}
+	op.refs++
+	f.mu.Unlock()
+	op.mu.Lock()
+	return func() {
+		op.mu.Unlock()
+		f.mu.Lock()
+		op.refs--
+		if op.refs == 0 {
+			delete(f.inodes, id)
+		}
+		f.mu.Unlock()
+	}
 }

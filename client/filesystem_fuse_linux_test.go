@@ -171,7 +171,7 @@ func TestFilesystemInodeIdentityCleanup(t *testing.T) {
 func TestOverlayReadonlyAppendFlagDoesNotCopyUp(t *testing.T) {
 	ctx := context.Background()
 	_, o, guard, upper, _, _ := overlayFixture(t, nil)
-	root := NewFUSERoot(o)
+	root := newCallbackFUSERoot(t, o)
 	fusefs.NewNodeFS(root, &fusefs.Options{NullPermissions: true})
 	var entry fuse.EntryOut
 	child, errno := root.Lookup(ctx, "conf.json", &entry)
@@ -295,8 +295,11 @@ func TestTicket32FUSEReleaseReclaimsOnlyAfterLastHandle(t *testing.T) {
 	if errno = handle.(fusefs.FileReleaser).Release(ctx); errno != 0 {
 		t.Fatal(errno)
 	}
+	if err := root.Publish(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if _, _, err := store.Get(ctx, node.id); !errors.Is(err, ErrNotFound) {
-		t.Fatal("FUSE last close retained inode", err)
+		t.Fatal("published FUSE last close retained inode", err)
 	}
 	if _, errno = node.Read(ctx, handle, make([]byte, 1), 0); errno != syscall.EBADF {
 		t.Fatal("released handle still readable", errno)
@@ -318,6 +321,9 @@ func TestTicket32FUSEReleaseReclaimsOnlyAfterLastHandle(t *testing.T) {
 		t.Fatal("open directory reclaimed", err)
 	}
 	dirHandle.(fusefs.FileReleasedirer).Releasedir(ctx, 0)
+	if err := root.Publish(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if _, _, err := store.Get(ctx, dirInfo.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatal("directory release retained inode", err)
 	}
@@ -518,7 +524,7 @@ func TestFilesystemFUSEBufferedWritesAndFailedClose(t *testing.T) {
 	ctx := context.Background()
 	filesystem, store := newTestFS(t)
 	view := &fuseBufferedTestView{Filesystem: filesystem}
-	root := NewFUSERoot(view)
+	root := newCallbackFUSERoot(t, view)
 	fusefs.NewNodeFS(root, &fusefs.Options{NullPermissions: true})
 	var entry fuse.EntryOut
 	inode, h, _, errno := root.Create(ctx, "buffered", syscall.O_RDWR, 0600, &entry)
@@ -550,7 +556,7 @@ func TestFilesystemFUSEBufferedWritesAndFailedClose(t *testing.T) {
 		t.Fatal(errno)
 	}
 	view.fail = true
-	if errno = h.(*fsOpenFile).Release(ctx); errno != syscall.EIO {
+	if errno = h.(*fsOpenFile).Release(ctx); errno != 0 {
 		t.Fatal(errno)
 	}
 	if view.releases != 0 || !h.(*fsOpenFile).closed {
@@ -561,6 +567,9 @@ func TestFilesystemFUSEBufferedWritesAndFailedClose(t *testing.T) {
 	}
 	if end, _, ok := root.numbers.buffer.Pending(node.id); !ok || end != 64 {
 		t.Fatal(end, ok)
+	}
+	if err := root.numbers.buffer.FlushAll(ctx); !errors.Is(err, syscall.EIO) {
+		t.Fatal("queued close failure was hidden", err)
 	}
 	view.fail = false
 	if err := root.numbers.buffer.FlushAll(ctx); err != nil {
@@ -580,7 +589,7 @@ func TestFilesystemFUSEBufferedMetadataAppendAndFsync(t *testing.T) {
 	ctx := context.Background()
 	filesystem, _ := newTestFS(t)
 	view := &fuseBufferedTestView{Filesystem: filesystem}
-	root := NewFUSERoot(view)
+	root := newCallbackFUSERoot(t, view)
 	fusefs.NewNodeFS(root, &fusefs.Options{NullPermissions: true})
 	var entry fuse.EntryOut
 	inode, h, _, errno := root.Create(ctx, "ordered", syscall.O_RDWR, 0600, &entry)
@@ -634,7 +643,7 @@ func TestFilesystemFUSEOSyncCapacityFailure(t *testing.T) {
 	ctx := context.Background()
 	filesystem, _ := newTestFS(t)
 	view := &fuseBufferedTestView{Filesystem: filesystem}
-	root := NewFUSERoot(view)
+	root := newCallbackFUSERoot(t, view)
 	fusefs.NewNodeFS(root, &fusefs.Options{NullPermissions: true})
 	var entry fuse.EntryOut
 	inode, h, _, errno := root.Create(ctx, "sync-capacity", syscall.O_RDWR|syscall.O_SYNC, 0600, &entry)
@@ -663,7 +672,7 @@ func TestFilesystemFUSEBuffersSeveralBlocksBeforePublication(t *testing.T) {
 	ctx := context.Background()
 	filesystem, _ := newTestFS(t)
 	view := &fuseBufferedTestView{Filesystem: filesystem}
-	root := NewFUSERoot(view)
+	root := newCallbackFUSERoot(t, view)
 	fusefs.NewNodeFS(root, &fusefs.Options{NullPermissions: true})
 	var entry fuse.EntryOut
 	inode, h, _, errno := root.Create(ctx, "pipeline", syscall.O_RDWR, 0600, &entry)
@@ -682,8 +691,14 @@ func TestFilesystemFUSEBuffersSeveralBlocksBeforePublication(t *testing.T) {
 	if errno = node.Flush(ctx, h); errno != 0 {
 		t.Fatal(errno)
 	}
+	if view.writes != 0 || view.syncs != 0 {
+		t.Fatal("ordinary flush waited for publication", view.writes, view.syncs)
+	}
+	if err := root.numbers.buffer.FlushAll(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if view.writes != 1 || view.syncs != 0 {
-		t.Fatal("FUSE did not publish a multi-block window", view.writes, view.syncs)
+		t.Fatal("publication did not coalesce blocks", view.writes, view.syncs)
 	}
 	if errno = h.(*fsOpenFile).Release(ctx); errno != 0 {
 		t.Fatal(errno)
@@ -751,7 +766,7 @@ func TestDirectoryTypeHints(t *testing.T) {
 			t.Fatal(err)
 		}
 		v := &countingDirectoryView{FilesystemView: f, entries: decoded}
-		stream, errno := NewFUSERoot(v).Readdir(ctx)
+		stream, errno := newCallbackFUSERoot(t, v).Readdir(ctx)
 		if errno != 0 {
 			t.Fatal(errno)
 		}
@@ -858,7 +873,7 @@ func TestFUSEBufferedAttributesDuringPublication(t *testing.T) {
 				defer cancel()
 				f, _ := newTestFS(t)
 				v := &stalledInodeView{Filesystem: f, op: op, entered: make(chan struct{}), resume: make(chan struct{})}
-				root := NewFUSERoot(v)
+				root := newCallbackFUSERoot(t, v)
 				fusefs.NewNodeFS(root, &fusefs.Options{NullPermissions: true})
 				create := func(name string) (*FSNode, fusefs.FileHandle) {
 					node, h, _, err := root.Create(ctx, name, syscall.O_RDWR, 0600, &fuse.EntryOut{})
@@ -904,7 +919,7 @@ func TestFUSEBufferedAttributesDuringPublication(t *testing.T) {
 						t.Error(err)
 					}
 				} else {
-					if _, err := a.Read(ctx, ha, make([]byte, 1), 0); err != 0 {
+					if _, err := a.Read(ctx, ha, make([]byte, 2), 0); err != 0 {
 						t.Error(err)
 					}
 				}
@@ -923,7 +938,7 @@ func TestFUSEIndependentInodeIO(t *testing.T) {
 			ctx := context.Background()
 			f, _ := newTestFS(t)
 			v := &stalledInodeView{Filesystem: f, op: op, entered: make(chan struct{}), resume: make(chan struct{})}
-			root := NewFUSERoot(v)
+			root := newCallbackFUSERoot(t, v)
 			fusefs.NewNodeFS(root, &fusefs.Options{NullPermissions: true})
 			create := func(name string, flags uint32) (*FSNode, fusefs.FileHandle) {
 				inode, h, _, err := root.Create(ctx, name, flags, 0600, &fuse.EntryOut{})
@@ -949,7 +964,7 @@ func TestFUSEIndependentInodeIO(t *testing.T) {
 			go func() {
 				switch op {
 				case "read":
-					_, err := a.Read(ctx, ha, make([]byte, 1), 0)
+					_, err := a.Read(ctx, ha, make([]byte, 2), 0)
 					blocked <- err
 				case "O_SYNC":
 					_, err := a.Write(ctx, ha, []byte("a"), 0)
@@ -976,7 +991,7 @@ func TestFUSEIndependentInodeIO(t *testing.T) {
 					err = syscall.EIO
 				}
 				if err == 0 && v.op == "sync" {
-					_, err = a.Read(ctx, ha, make([]byte, 1), 0)
+					_, err = a.Read(ctx, ha, make([]byte, 2), 0)
 				}
 				completed <- err
 			}()
@@ -1020,4 +1035,13 @@ func TestFUSEOpenAndSyncMetadataReads(t *testing.T) {
 	if err = n.Fsync(ctx, fh, 0); err != 0 || reads != 1 || store.syncs.Load() != 1 {
 		t.Fatalf("sync returned %v, total inode reads %d, fences %d", err, reads, store.syncs.Load())
 	}
+}
+
+// These callback tests drive publication explicitly. Mount and asynchronous
+// callback tests exercise the production background scheduler separately.
+func newCallbackFUSERoot(t *testing.T, view FilesystemView) *FSNode {
+	t.Helper()
+	root := NewFUSERoot(view)
+	root.numbers.buffer.StopBackground()
+	return root
 }

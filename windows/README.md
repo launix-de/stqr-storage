@@ -98,21 +98,25 @@ Alternate data streams and Windows security descriptors are not implemented. Win
 creation; the adapter returns an explicit unsupported error for that operation.
 Existing Linux hardlinks share their inode and content when read from Windows.
 
-Ordinary adjacent writes are staged as exact byte ranges in a buffer with at most
-1 MiB of pending payload across the mount. Getattr reports the pending EOF and
-timestamps without draining the buffer. Reads, metadata changes, append,
-cleanup/close and a one-second background worker publish pending bytes to the
-shared filesystem core. Publication waits for accepted results, with no physical
-durability fence; `FlushFileBuffers`/Fsync requests publication followed by Sync.
-Append keeps the remote atomic EOF selection. Native close/cleanup cannot return
-a writeback failure to the application, so close completion alone is not an
-accepted-publication guarantee. Failed publication retains its bytes and inode
-reference for background retry; successful publication retires the closed handle's
-reference. Unreportable cleanup errors survive a successful retry until a
-foreground operation, explicit FlushFileBuffers/Fsync or shutdown reports them.
-Graceful
-shutdown drains the buffer with a live context before the final connection Sync.
-Abrupt termination can lose locally staged data, just as other buffered writes.
+Ordinary writes stage exact byte ranges with at most 8 MiB of queued and
+in-flight payload across the mount. Getattr overlays pending EOF and timestamps.
+Four bounded background workers publish independent inodes after a 10 ms batching
+window; completion schedules further work immediately. New writes to the same
+inode can queue while an earlier ACK remains outstanding, with publication kept
+in order. Backpressure applies at the payload bound or 1024 deferred releases.
+Reads entirely covered by local writes use those bytes; other reads, metadata
+changes and append publish first. Unknown remote bytes are never invented.
+
+Native cleanup/close transfers ownership of bytes and inode tokens to the buffer
+without waiting for ACKs. Successful publication and release retire the token;
+failures retain the exact bytes and pin for retry. Background errors survive a
+successful retry until an explicit observation. `FlushFileBuffers`/Fsync requests
+publication followed by Sync. Direct Go `Flush` and `Close` retain their synchronous
+publication semantics; publication ACK alone does not confirm durability.
+Append keeps the remote atomic EOF selection. Per-inode operation locks let other
+files continue during one file's publication or sync. Graceful shutdown stops
+background scheduling, drains with a live context and executes the connection's
+final Sync. Abrupt termination can lose locally staged data.
 The shared Go core still performs inode/index transactions for each published
 range; this adapter change coalesces ranges but does not redesign large-file index
 updates.
@@ -173,3 +177,14 @@ testing on real Windows with WinFsp; Wine callback tests do not load its driver.
 
 For incremental backups with hardlinks, use Linux FUSE or `kstqr` and
 [`rsync --link-dest`](../docs/filesystem-posix.md#incremental-backups).
+
+Reproduce the Go-core slow-backend comparison from this module (32 writes with
+1 ms artificial publication delay, including the final drain):
+
+```sh
+go test -race ./...
+go test -run '^$' -bench BenchmarkWindowsSlowACK -benchtime=5x
+```
+
+These tests run on Linux. Native WinFsp callbacks require Windows CI; a successful
+Go-core test or cross-compilation is not a native Windows execution test.

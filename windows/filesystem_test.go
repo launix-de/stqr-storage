@@ -20,7 +20,9 @@ func fixture(t *testing.T) (*Filesystem, *client.MemoryFilesystemStore) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	return New(context.Background(), v, false), store
+	fs := New(context.Background(), v, false)
+	t.Cleanup(fs.writes.StopBackground)
+	return fs, store
 }
 func TestHandlesSurviveRenameAndUnlink(t *testing.T) {
 	f, _ := fixture(t)

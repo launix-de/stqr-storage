@@ -48,17 +48,24 @@ durable outcome and is reported without an automatic import retry.
 ## FUSE write buffering
 
 Ordinary writes use mount-local byte-range staging by default. Adjacent writes
-are combined into requests of at most 1 MiB, with at most 1 MiB of pending payload
-across the mount. Only bytes supplied by the writer are staged: the client does
-not cache a complete remote page and later overwrite unrelated remote changes.
-Nonadjacent writes, capacity pressure, reads, append, attribute changes and close
-publish the relevant buffered data. An idle open writer can keep its final range
-pending until one of these publication boundaries. The executable also drains
-pending data before closing its bucket connections at shutdown.
+are combined into requests with at most 8 MiB of staged and in-flight payload
+across the mount. Only bytes supplied by the writer are staged. Four bounded
+background workers publish independent inodes, with a 10 ms batching window;
+completion schedules further work immediately. A write to the same inode can
+stage its next range while an earlier ACK remains outstanding. Publication is
+ordered per inode, and failed snapshots retry before newer overlapping writes.
+Backpressure applies at the payload bound or at 1024 deferred inode releases.
+
+Reads entirely covered by local writes use those exact bytes directly. Other
+reads, append and attribute changes publish the relevant buffered data first.
+Unknown remote data is never substituted with zeros. Shutdown stops background
+scheduling, drains pending data and requests the connection durability fence
+with a live context before closing bucket connections. Getattr overlays pending EOF and timestamps without draining.
 
 Writable handles deliberately retain `FOPEN_DIRECT_IO`. This lets Linux
 invalidate cached readonly descriptors and readonly mappings after a local
-write; a subsequent read publishes the pending range before fetching its data.
+write; a subsequent read uses fully covered local bytes or publishes before
+fetching remote data.
 The adapter does not enable FUSE's kernel `WRITEBACK_CACHE`, whose EOF/append and
 remote mutation assumptions do not match independent STQR writers. Metadata
 queries report the pending local size and timestamps without forcing a write
@@ -67,17 +74,17 @@ publication for every query.
 Publication and durability are separate:
 
 - Ordinary write completion can mean data is in the bounded client buffer.
-- FUSE `Flush` waits for accepted object publication and reports errors to
-  `close`, without a disk checkpoint. Native `Release` is one-shot and cannot
-  report a later error to the application; failed final cleanup transfers its
-  bytes and inode protection to the mount for retry on publication/shutdown.
+- FUSE `Flush` and native `Release` acknowledge local ownership without waiting
+  for publication. `Release` transfers the inode token to the buffer until its
+  bytes are accepted and the release succeeds. Background errors survive retries
+  until a later flush, explicit sync or shutdown observes them.
 - `fsync`, `fdatasync`, `O_SYNC` and `O_DSYNC` publish first and then request the
   existing filesystem durability fence.
 - Append publishes pending ranges first, then chooses EOF in the remote atomic
   append transaction, preserving independent-mount append behavior.
 
 Other clients see data after accepted publication. Failed publication retains
-its exact bytes for retry; failed close publication retains the open inode pin
+its exact bytes for retry; deferred close publication retains the open inode pin
 rather than permitting orphan reclamation. A successful retry publishes the
 bytes and retires the closed handle's pin; the ordinary explicit sync path
 then confirms durability. Unsynced
@@ -119,3 +126,14 @@ Ordinary writes and close do not sync; `fsync`, `fdatasync` and `O_SYNC` do.
 Modes, owners and timestamps are synthesized for the mount rather than stored.
 Directory creation, rename, links and persistent attribute changes are not
 supported. Tar/fsck operations and overlays use the normal `fs` format.
+
+Reproduce the slow-backend comparison (32 writes, 1 ms artificial ACK delay):
+
+```sh
+go test ./client -run '^$' -bench BenchmarkFilesystemFUSESlowACK -benchtime=5x
+STQR_TEST_FUSE=1 go test -race ./client -run 'TestFilesystemKernelMountCloseWhileACKHeld|TestFilesystemFUSEHeldACK|TestFileWriteBuffer'
+```
+
+The comparison includes the final publication drain in both cases; only explicit
+sync requests add durability fences. Native Windows coverage is described in
+`windows/README.md`.

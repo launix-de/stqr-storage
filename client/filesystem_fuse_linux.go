@@ -109,6 +109,7 @@ func (f *Filesystem) FUSERoot() *FSNode {
 func NewFUSERoot(view FilesystemView) *FSNode {
 	numbers := &fsInodeNumbers{buffer: NewFileWriteBuffer(view.WriteAt), next: 1, ids: map[ObjectID]weak.Pointer[fsInodeIdentity]{}, nodes: map[ObjectID]weak.Pointer[FSNode]{}}
 	root := &FSNode{coherent: &atomic.Bool{}, filesystem: view, id: FilesystemRootID(), numbers: numbers, identity: numbers.acquire(FilesystemRootID())}
+	numbers.buffer.StartBackground(context.Background())
 	numbers.nodes[root.id] = weak.Make(root)
 	return root
 }
@@ -125,7 +126,6 @@ type fsOpenFile struct {
 	writable bool
 	append   bool
 	identity *fsInodeIdentity
-	publish  func(context.Context) error
 	buffer   *FileWriteBuffer
 }
 
@@ -135,25 +135,15 @@ func (h *fsOpenFile) Release(ctx context.Context) syscall.Errno {
 	if h.closed {
 		return 0
 	}
-	ctx = context.WithoutCancel(ctx)
-	failed := func(err error) syscall.Errno {
-		if h.buffer != nil && h.view != nil {
-			view, id, token := h.view, h.id, h.token
-			h.buffer.DeferRelease(id, token, func(ctx context.Context) error { return view.Release(ctx, id, token) })
-		}
-		// The native bridge drops this handle regardless of the return value.
-		// The shared buffer now owns the remaining publication/reference work.
+	if h.buffer != nil && h.view != nil {
+		view, id, token := h.view, h.id, h.token
+		h.buffer.DeferRelease(id, token, func(ctx context.Context) error { return view.Release(ctx, id, token) })
 		h.closed = true
-		return fsErrno(err)
-	}
-	if h.publish != nil {
-		if err := h.publish(ctx); err != nil {
-			return failed(err)
-		}
+		return 0
 	}
 	if h.view != nil {
-		if err := h.view.Release(ctx, h.id, h.token); err != nil {
-			return failed(err)
+		if err := h.view.Release(context.WithoutCancel(ctx), h.id, h.token); err != nil {
+			return fsErrno(err)
 		}
 	}
 	h.closed = true
@@ -244,6 +234,7 @@ func (n *FSNode) OpendirHandle(ctx context.Context, flags uint32) (fusefs.FileHa
 	if err := fsRetainOpen(ctx, n.filesystem, n.id, h); err != nil {
 		return nil, 0, fsErrno(err)
 	}
+	n.prepareHandle(h)
 	stream, errno := n.Readdir(ctx)
 	if errno != 0 {
 		_ = h.Release(ctx)
@@ -275,6 +266,8 @@ type FSMountOptions struct {
 	// Optional owner-supplied buffer allows an executable to drain pending
 	// accepted writes before shutting down its bucket connections.
 	WriteBuffer *FileWriteBuffer
+	// Context owns background publication; shutdown drains with a live context.
+	Context context.Context
 }
 
 func MountFilesystem(view FilesystemView, mountpoint string, opt FSMountOptions) (*fuse.Server, error) {
@@ -285,13 +278,19 @@ func MountFilesystem(view FilesystemView, mountpoint string, opt FSMountOptions)
 	}
 	root := NewFUSERoot(view)
 	if opt.WriteBuffer != nil {
+		root.numbers.buffer.StopBackground()
 		root.numbers.buffer = opt.WriteBuffer
+		root.numbers.buffer.StartBackground(context.Background())
+	}
+	if opt.Context != nil {
+		root.numbers.buffer.StartBackground(opt.Context)
 	}
 	mounted, err := fusefs.Mount(mountpoint, root, &fusefs.Options{
 		MountOptions: fuse.MountOptions{FsName: "stqr", Name: "stqr", Debug: opt.Debug, AllowOther: opt.AllowOther, Options: options, MaxWrite: 1 << 20, MaxReadAhead: 1 << 20},
 		EntryTimeout: &zero, AttrTimeout: &zero, NegativeTimeout: &zero, NullPermissions: true,
 	})
 	if err != nil {
+		root.numbers.buffer.StopBackground()
 		return nil, err
 	}
 	root.startInvalidations(mounted)
@@ -433,14 +432,13 @@ func (n *FSNode) publish(ctx context.Context) error {
 }
 func (n *FSNode) prepareHandle(h *fsOpenFile) {
 	h.mu.RLock()
-	prepared := h.closed || h.publish != nil
+	prepared := h.closed || h.buffer != nil
 	h.mu.RUnlock()
 	if prepared {
 		return
 	}
 	h.mu.Lock()
-	if !h.closed && h.publish == nil {
-		h.publish = n.publish
+	if !h.closed && h.buffer == nil {
 		h.buffer = n.ioState().buffer
 	}
 	h.mu.Unlock()
@@ -632,6 +630,12 @@ func (n *FSNode) Read(ctx context.Context, fh fusefs.FileHandle, dst []byte, off
 	defer release()
 	n.ioLock().RLock()
 	defer n.ioLock().RUnlock()
+	if err := ctx.Err(); err != nil {
+		return nil, fsErrno(err)
+	}
+	if n.ioState().buffer.ReadLocal(n.id, dst, offset) {
+		return fuse.ReadResultData(dst), 0
+	}
 	if err := n.ioState().buffer.Flush(ctx, n.id); err != nil {
 		return nil, fsErrno(err)
 	}
@@ -709,7 +713,7 @@ func (n *FSNode) Flush(ctx context.Context, fh fusefs.FileHandle) syscall.Errno 
 		return errno
 	}
 	defer release()
-	return fsErrno(n.publish(ctx))
+	return fsErrno(n.ioState().buffer.TakeError(n.id))
 }
 func (n *FSNode) Unlink(ctx context.Context, name string) syscall.Errno {
 	return fsErrno(n.filesystem.Unlink(ctx, n.id, name))
@@ -860,3 +864,10 @@ func (n *FSNode) startInvalidations(server *fuse.Server) {
 		}
 	}()
 }
+
+// Publish drains the mount's accepted local writes and deferred inode releases.
+// Shutdown callers stop scheduling first and provide a live drain context, then
+// perform their connection's durability fence before closing the connection.
+func (n *FSNode) Publish(ctx context.Context) error { return n.ioState().buffer.FlushAll(ctx) }
+
+func (n *FSNode) StopWriteback() { n.ioState().buffer.StopBackground() }

@@ -55,7 +55,7 @@ func TestFileWriteBufferCoalescesOnlyWrittenRanges(t *testing.T) {
 	if _, err := b.Write(ctx, id, []byte("B"), 8); err != nil {
 		t.Fatal(err)
 	}
-	if calls != 2 || remote[2] != 'A' || remote[8] == 'B' {
+	if calls != 1 || remote[2] == 'A' || remote[8] == 'B' {
 		t.Fatal("noncontiguous boundary", calls, string(remote))
 	}
 	if err := b.FlushAll(ctx); err != nil || calls != 3 || remote[8] != 'B' {
