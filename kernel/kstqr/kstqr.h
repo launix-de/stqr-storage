@@ -94,6 +94,12 @@ struct ks_entry {
 };
 struct ks_fs {
 	struct semaphore wb_slots;
+	struct semaphore close_slots;
+	atomic_t close_pending;
+	spinlock_t close_lock;
+	struct list_head closing;
+	struct delayed_work close_work;
+	wait_queue_head_t close_wait;
 	atomic64_t wb_pending, wb_deferred, wb_acked;
 	spinlock_t wb_diag_lock;
 	unsigned long wb_last_ino;
@@ -108,7 +114,7 @@ struct ks_fs {
 	stqr_fence *fence;
 	stqr_commit_mark durable;
 	struct ks_cache *cache;
-	struct workqueue_struct *read_queue, *write_queue, *writeback_queue;
+	struct workqueue_struct *read_queue, *write_queue, *close_queue, *writeback_queue;
 	size_t cache_budget;
 	bool cache_fixed, read_pressure;
 	unsigned long pressure_check;
@@ -141,6 +147,7 @@ struct ks_inode {
 	struct mutex reference_lock;
 	struct ks_file_reference *reference;
 	spinlock_t writeback_lock;
+	unsigned writeback_preparing;
 	struct semaphore wb_slots;
 	struct ks_writeback_retry wb_retry;
 	struct list_head writeback_pending;

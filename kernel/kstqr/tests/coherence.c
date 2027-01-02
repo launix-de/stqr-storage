@@ -61,7 +61,10 @@ int main(int argc, char **argv)
     REQUIRE(!memcmp(large,"LLLLLmiddleLLLLL",16));
     REQUIRE(!fsync(fd)); REQUIRE(!close(fd)); REQUIRE(!unlink("/mnt/subscription-large")); free(large);
     fd = open("/mnt/subscription.txt",O_CREAT|O_TRUNC|O_RDWR,0644); REQUIRE(fd >= 0);
-    REQUIRE(write(fd,content,sizeof(content)) == sizeof(content)); REQUIRE(!close(fd));
+    REQUIRE(write(fd,content,sizeof(content)) == sizeof(content));
+    /* A different mount cannot mmap unaccepted local dirty bytes. Ordinary
+     * close is asynchronous; establish publication explicitly for this test. */
+    REQUIRE(!fsync(fd)); REQUIRE(!close(fd));
     REQUIRE(stat("/readonly/subscription-created",&st) < 0 && errno == ENOENT);
     ro = test_open_eventually("/readonly/subscription.txt",O_RDONLY); REQUIRE(ro >= 0);
     char *mapping = mmap(NULL,4096,PROT_READ,MAP_SHARED,ro,0); REQUIRE(mapping != MAP_FAILED);

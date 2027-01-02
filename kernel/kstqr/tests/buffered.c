@@ -89,16 +89,16 @@ static void dirty_coherence(const char *endpoint)
     contents(fd,expected,8192); CHECK(!close(fd)); free(expected);
     puts("KSTQR_BUFFERED_DIRTY_COHERENCE_PASS");
 }
-/* Closing a descriptor is a publication/error boundary, including dup-close.
- * Keep another descriptor alive so failed publication can be retried without
- * discarding dirty bytes or their object-reference protection. */
+/* Ordinary close must not force publication. Explicit sync reports a delayed
+ * publication failure while dirty bytes remain available for retry. */
 static void close_publication(const char *endpoint)
 {
     int fd=open("/mnt/buffered-close",O_CREAT|O_TRUNC|O_RDWR|O_CLOEXEC,0600); CHECK(fd>=0);
     int duplicate=fcntl(fd,F_DUPFD_CLOEXEC,0); CHECK(duplicate>=0);
     control(endpoint,"writeback-fail");
     CHECK(write(fd,"close-data",10)==10);
-    CHECK(close(duplicate)<0 && errno==EREMOTEIO);
+    int closed=close(duplicate); CHECK(!closed || errno==EREMOTEIO);
+    CHECK(fsync(fd)<0 && errno==EREMOTEIO);
     contents(fd,"close-data",10);
     control(endpoint,"writeback-retry");
     int err=-1;
@@ -109,7 +109,7 @@ static void close_publication(const char *endpoint)
     int other=test_open_eventually("/other/buffered-close",O_RDONLY|O_CLOEXEC); CHECK(other>=0);
     char bytes[10]; CHECK(test_pread_eventually(other,bytes,sizeof(bytes),0,"close-data")==10);
     CHECK(!close(other));
-    puts("KSTQR_BUFFERED_CLOSE_PASS publication_error_retry_retained_bytes");
+    puts("KSTQR_BUFFERED_CLOSE_PASS async_close_sync_error_retry_retained_bytes");
 }
 static unsigned long long batches(void)
 {
@@ -140,8 +140,9 @@ static void first_page_publication(const char *endpoint)
     /* Syncing one file starts both batches. A separate descriptor must
      * still observe its own failure, even if its worker finished first. */
     CHECK(batches()>=before+2);
-    CHECK(close(extra)<0 && errno==EREMOTEIO);
-    CHECK(close(other)<0 && errno==EREMOTEIO);
+    int closed=close(extra); CHECK(!closed || errno==EREMOTEIO);
+    closed=close(other); CHECK(!closed || errno==EREMOTEIO);
+    CHECK(fsync(sibling)<0 && errno==EREMOTEIO);
     contents(sibling,data,size);
     contents(fd,data,size);
     control(endpoint,"writeback-retry");
