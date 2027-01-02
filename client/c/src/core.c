@@ -866,7 +866,13 @@ static int dispatch_update(stqr_client *c, unsigned opcode, struct buf *m) {
         u.change=STQR_UPDATE_RESYNC;u.offset=0;u.length=0;u.data=NULL;u.size=0;
     }
     if (u.change == STQR_UPDATE_INVALIDATED) {
-        if (u.size || u.part || u.parts != 1 || !binding || !binding->invalidate) return -EPROTO;
+        if (u.size || u.part || u.parts != 1) return -EPROTO;
+        /* No-reply UNSUB retires the local binding before an already queued
+         * one-shot push necessarily arrives. Its unique SID no longer owns
+         * coverage; ignore only a structurally valid late invalidation rather
+         * than breaking unrelated requests on this shared owner connection. */
+        if (!binding) return 0;
+        if (!binding->invalidate) return -EPROTO;
         binding->invalidated = 1;
         if (binding->pending) return 0;
         if (c->update && !retiring) c->update(c->update_arg, &u);

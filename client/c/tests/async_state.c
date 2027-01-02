@@ -641,6 +641,61 @@ static void inject_retiring_update(stqr_client *c,stqr_id sid) {
  number(&body,0,8);number(&body,4,8);number(&body,0,1);number(&body,4,8);blob(&body,"late",4);
  assert(!dispatch_update(c,0x112,&body));drop(&body);
 }
+/* A one-shot INVALIDATE can already be in the owner's send queue when the
+ * client sends no-reply UNSUB. Retiring that SID must not poison an unrelated
+ * accepted CAS, including when both frames arrive in one readiness sweep. */
+static void late_invalidation_after_discard(unsigned invalid) {
+ struct stqr_socket socket={.hold=1};stqr_client *c=sq_alloc(sizeof(*c));
+ struct sq_channel *owner=sq_alloc(sizeof(*owner));struct result first={0},later={0},fence={0};
+ unsigned lost=0;assert(c&&owner);
+ c->bucket.bytes[0]=1;c->channels=owner;c->channel_count=1;owner->socket=&socket;
+ owner->capabilities=STQR_CAP_DURABILITY|STQR_CAP_CONNECTION_SYNC|STQR_CAP_SUBSCRIPTIONS;
+ load_channel(c,owner);stqr_set_update_handler(c,discarded_coverage,&lost);
+ stqr_options options={.accepted=1};options.request_id.bytes[0]=91;
+ stqr_object_id object={{7}};
+ assert(!stqr_cas_async(c,object,1,0,"old!",4,"new!",4,&options,completed,&first));
+ assert(socket.held.n&&!first.called&&stqr_async_pending(c)==1);
+ struct sq_binding *binding=add_test_binding(c,owner,55);binding->invalidate=1;
+ stqr_id sid=binding->id;
+ assert(!stqr_unsubscribe_discard(c,sid));
+ assert(!*binding_slot(c,sid)&&!c->retiring&&socket.calls[0x111]==1);
+ assert(!socket.closed&&!any_lost(c)&&!first.called);
+ if(invalid==1)binding=add_test_binding(c,owner,55); /* Known ordinary SUB: wrong class. */
+ if(invalid==5)memset(&sid,0,sizeof(sid));
+ struct buf body={0},message={0};stqr_u8 push_id[16]={0};
+ put(&body,sid.bytes,16);number(&body,invalid==8?0:1,8);
+ number(&body,invalid==3?1:0,4);number(&body,invalid==3?2:invalid==7?0:1,4);
+ number(&body,STQR_UPDATE_INVALIDATED,1);number(&body,0,8);number(&body,0,8);
+ number(&body,0,1);number(&body,invalid==2?1:0,8);
+ blob(&body,invalid==2?"x":NULL,invalid==2?1:0);
+ if(invalid==4)body.n--; /* Truncated payload-length prefix. */
+ if(invalid==6)number(&body,0,1); /* Trailing bytes are still malformed. */
+ number(&message,1,1);number(&message,3,1);number(&message,0x112,2);put(&message,push_id,16);
+ put(&message,body.p,body.n);
+ assert(message.n<126);stqr_u8 frame[2]={0x82,(stqr_u8)message.n};
+ put(&socket.replies,frame,sizeof(frame));put(&socket.replies,message.p,message.n);
+ drop(&body);drop(&message);
+ int progress=stqr_poll(c,0);
+ if(!invalid) {
+  assert(progress>0&&"late INVALIDATE must preserve healthy concurrent CAS");
+  assert(c->socket==&socket&&!socket.closed&&!lost&&!any_lost(c));
+  assert(!first.called&&stqr_async_pending(c)==1);
+  options.request_id.bytes[0]=92;object.bytes[0]=8;
+  assert(!stqr_cas_async(c,object,1,0,"old!",4,"new!",4,&options,completed,&later));
+  release_held(&socket);
+  for(unsigned i=0;i<4&&(!first.called||!later.called);i++)assert(stqr_poll(c,0)>0);
+  assert(first.called==1&&!first.error&&first.status==200);
+  assert(later.called==1&&!later.error&&later.status==200);
+  assert(!stqr_async_pending(c)&&!any_lost(c)&&!lost&&!socket.closed);
+  assert(!*binding_slot(c,sid)&&!socket.calls[0x122]&&!socket.calls[0x119]);
+ } else {
+  assert(progress==-EPROTO&&socket.closed&&lost==1);
+  assert(first.called==1&&first.error==-EINPROGRESS&&any_lost(c));
+  assert(stqr_connection_sync_async(c,completed,&fence)==-ESTALE);
+ }
+ stqr_close(c);
+ printf("C late INVALIDATE after no-reply UNSUB: invalid=%u valid_push_preserves_concurrent_CAS=%u\n",invalid,!invalid);
+}
 static void discard_no_send_preserves_other_write(int no_send) {
  struct stqr_socket socket={0};stqr_client *c=sq_alloc(sizeof(*c));struct sq_channel *owner=sq_alloc(sizeof(*owner));struct result write={0},fence={0};
  assert(c&&owner);c->bucket.bytes[0]=1;c->channels=owner;c->channel_count=1;owner->socket=&socket;
@@ -1117,6 +1172,7 @@ int main(void) {
     bounded_send_scratch();
     scoped_mutation_push_order();
     discard_has_no_pending_or_fence();
+    for(unsigned invalid=0;invalid<=8;invalid++)late_invalidation_after_discard(invalid);
     discard_no_send_preserves_other_write(1);discard_no_send_preserves_other_write(0);
     retirement_drains_before_fresh_subscribe();retirement_owner_teardown_and_reuse();retirement_mixed_owner_middle_unlink();
     rejected_handshake();rejected_later_stream_frame(2);rejected_later_stream_frame(3);

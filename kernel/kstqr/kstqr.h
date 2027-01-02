@@ -206,10 +206,12 @@ struct ks_notify_writer {
 	struct ks_notice *notice;
 };
 bool ks_cache_cas_ordered(struct ks_fs *, stqr_object_id, struct ks_notify_writer *);
-void ks_notify_complete(struct ks_fs *, struct ks_notify_writer *, bool);
+void ks_notify_complete(struct ks_fs *, struct ks_notify_writer *, bool,
+			const void *, size_t, const void *, size_t);
+u32 ks_notify_local_mask(stqr_object_id, const void *, size_t, const void *, size_t);
 void ks_notify_stop(struct ks_fs *);
 void ks_notify_change(struct ks_fs *, stqr_object_id, const void *, size_t,
-		      struct ks_entry *, size_t, bool);
+		      struct ks_entry *, size_t, u32);
 int ks_decode_cached(stqr_object_id, const void *, size_t, struct ks_node *);
 bool ks_cache_cas_matches(struct ks_fs *, stqr_object_id, const void *, size_t,
                           const stqr_info *, const stqr_transport_scope *);
